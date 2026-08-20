@@ -13,6 +13,7 @@ etagere = "0.2"
 cosmic-text = "0.19"
 lru = { version = "0.16", default-features = false }
 rustc-hash = "2"
+klyff_msdf = { path = "../klyff-msdf-text-effects/crates/klyff_msdf", features = ["wgpu", "skrifa"] }
 
 [dev-dependencies]
 winit = "0.30"

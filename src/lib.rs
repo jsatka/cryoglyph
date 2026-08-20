@@ -16,12 +16,18 @@ mod viewport;
 
 pub use cache::Cache;
 pub use effect::{
-    EffectGroup, EffectOutline, EffectPrepareError, EffectShadow, EffectStyle,
-    MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_GLYPHS,
+    DEFAULT_EFFECT_FRAME_GLYPHS, DEFAULT_EFFECT_FRAME_TEXELS, DEFAULT_EFFECT_FRAME_WORK,
+    DEFAULT_MTSDF_MIN_PHYSICAL_FONT_SIZE, EFFECT_MTSDF_RANGE_TIERS, EFFECT_MTSDF_TEXELS_PER_EM,
+    EffectBackend, EffectFallbackReason, EffectGroup, EffectOutline, EffectPrepareError,
+    EffectPrepareOutcome, EffectRangeTier, EffectShadow, EffectStyle, MAX_EFFECT_GLYPH_SDF_PIXELS,
+    MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_GLYPH_SEGMENTS, MAX_EFFECT_GLYPH_WORK, MAX_EFFECT_GLYPHS,
     MAX_EFFECT_NEGATIVE_GLYPHS, MAX_EFFECT_PREWARM_GLYPHS, MAX_EFFECT_SPREAD,
+    MAX_EFFECT_UNION_PIXELS,
 };
-pub use effect_atlas::{EffectAtlas, EffectAtlasStats};
-pub use effect_cache::{EffectCacheBudget, EffectCacheProgress, EffectCacheSet};
+pub use effect_atlas::{EffectAtlas, EffectAtlasStats, EffectResidencyLease};
+pub use effect_cache::{
+    EffectCacheBudget, EffectCacheProgress, EffectCacheSet, EffectWorkBudget, EffectWorkUsage,
+};
 pub use effect_render::{EffectRenderer, EffectRendererStats};
 pub use error::{PrepareError, RenderError};
 pub use text_atlas::{ColorMode, TextAtlas};

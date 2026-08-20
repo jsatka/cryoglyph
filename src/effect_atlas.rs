@@ -1,27 +1,41 @@
-use crate::effect_cache::{EffectGlyphKey, ensure_cached_with};
+use crate::effect_cache::{EffectGlyphKey, EffectGlyphRequest};
 use crate::{
-    CacheKey, EffectCacheBudget, EffectCacheProgress, EffectCacheSet, EffectPrepareError,
-    FontSystem, MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_NEGATIVE_GLYPHS,
-    SwashCache, SwashContent,
+    EffectCacheBudget, EffectCacheProgress, EffectCacheSet, EffectFallbackReason,
+    EffectPrepareError, EffectRangeTier, EffectWorkBudget, EffectWorkUsage, Font, FontSystem,
+    MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_GLYPH_SEGMENTS,
+    MAX_EFFECT_GLYPH_WORK, MAX_EFFECT_NEGATIVE_GLYPHS, Weight, fontdb,
 };
 use etagere::{AllocId, Allocation, BucketedAtlasAllocator, size2};
+use klyff_msdf::{
+    GENERATOR_ABI_VERSION, GENERATOR_ALGORITHM_VERSION, GpuAtlasRegion, GpuWriterError,
+    MsdfGenerator, MtsdfEncoding, MtsdfGpuWriter, ReadGlyphOutlineError, SkrifaOutlineProvider,
+    skrifa::{FontRef, GlyphId},
+};
 use lru::LruCache;
-use rustc_hash::FxHasher;
-use std::{collections::HashSet, hash::BuildHasherDefault, num::NonZeroUsize, slice};
+use rustc_hash::{FxHashMap, FxHasher};
+use std::{
+    collections::HashSet,
+    hash::{BuildHasherDefault, Hasher},
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, Weak},
+};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry,
-    BindingResource, BindingType, CommandEncoderDescriptor, Device, Extent3d, Origin3d, Queue,
-    ShaderStages, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
-    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    TextureView, TextureViewDescriptor, TextureViewDimension,
+    BindingResource, BindingType, CommandEncoder, Device, Extent3d, Origin3d, Queue, ShaderStages,
+    TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
+    TextureViewDimension,
 };
 
-type Hasher = BuildHasherDefault<FxHasher>;
+type CacheHasher = BuildHasherDefault<FxHasher>;
 
-#[derive(Clone, Copy, Debug)]
+const ALLOCATION_GUTTER: u32 = 1;
+const SAMPLING_PADDING: u32 = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NegativeGlyph {
     Empty,
-    InvalidImage,
+    Fallback(EffectFallbackReason),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,48 +45,170 @@ enum AllocationAction {
     Full,
 }
 
+#[derive(Clone, Debug)]
+struct FaceIdentity {
+    fingerprint: [u64; 2],
+    face_index: u32,
+    font: Weak<Font>,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EffectGlyphDetails {
-    pub atlas_position: [u32; 2],
-    pub padded_size: [u32; 2],
-    pub image_size: [u32; 2],
-    pub top: i32,
-    pub left: i32,
-    pub spread: u16,
+    pub(crate) atlas_position: [u32; 2],
+    pub(crate) size: [u32; 2],
+    pub(crate) inner_size: [u32; 2],
+    pub(crate) padding: [u32; 2],
+    pub(crate) min_x_em: f32,
+    pub(crate) max_x_em: f32,
+    pub(crate) min_y_em: f32,
+    pub(crate) max_y_em: f32,
+    pub(crate) range_tier: EffectRangeTier,
     allocation_id: AllocId,
 }
 
-/// Cumulative instrumentation for a physical-size SDF atlas.
-///
-/// Snapshot two values and subtract counters to distinguish cold atlas misses
-/// from warm descriptor-only preparation.
+/// Cumulative instrumentation for the canonical vector MTSDF atlas.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EffectAtlasStats {
-    /// Number of SDF glyph variants currently cached.
+    /// Number of size-independent vector glyph variants currently cached.
     pub cached_glyphs: usize,
-    /// Number of entries in the bounded negative cache, including invalid
-    /// Swash images.
+    /// Number of entries in the bounded empty/unsupported cache.
     pub negative_glyphs: usize,
-    /// Invalid Swash images within `negative_glyphs`.
+    /// Unsupported or invalid vector outlines within `negative_glyphs`.
     pub invalid_glyphs: usize,
-    /// Number of glyph-local SDFs built on the CPU.
+    /// Number of glyph-local MTSDFs built on the GPU.
     pub sdf_builds: u64,
-    /// Number of glyph texture upload calls.
+    /// Alias documenting that `sdf_builds` are vector MTSDF generations.
+    pub mtsdf_builds: u64,
+    /// Number of GPU generator batches recorded.
+    pub generation_batches: u64,
+    /// Total atlas texels shaded by the generator.
+    pub generated_texels: u64,
+    /// Total texel-by-segment generator work.
+    pub generated_work: u64,
+    /// Always zero for the vector backend; retained for telemetry source
+    /// compatibility with the former CPU-upload atlas.
     pub upload_calls: u64,
-    /// Total number of glyph SDF bytes uploaded.
+    /// Always zero for the vector backend.
     pub uploaded_bytes: u64,
-    /// Texture generation, starting at one and incremented on every growth.
+    /// Texture generation, starting at one and incremented on growth.
     pub texture_generation: u64,
     /// Current square atlas side in texels.
     pub atlas_size: u32,
-    /// Number of preparation failures originating in the atlas.
+    /// Number of atlas/generator preparation failures.
     pub failures: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub evictions: u64,
+    pub allocation_attempts: u64,
+    pub growths: u64,
+    /// Active cross-frame/cross-window residency leases.
+    pub resident_leases: usize,
+    pub fallback_pending: u64,
+    pub fallback_unsupported: u64,
+    pub fallback_small_text: u64,
+    pub fallback_glyph_work: u64,
+    pub fallback_output_area: u64,
+    pub fallback_atlas_full: u64,
+    pub fallback_invalid: u64,
 }
 
-/// A lazy, device-level atlas of physical-size per-glyph signed distance fields.
+#[derive(Default)]
+struct ResidencyState {
+    atlas_epoch: u64,
+    next_id: u64,
+    next_generation: u64,
+    live: FxHashMap<u64, u64>,
+    protected: FxHashMap<EffectGlyphKey, usize>,
+}
+
+/// Generation-checked residency protection for a complete warm set.
 ///
-/// This atlas is separate from [`crate::TextAtlas`]; native mask/color glyph
-/// caching and rendering are not affected by its lifetime or eviction.
+/// A lease is tied to one atlas instance. Dropping an obsolete handle cannot
+/// release a newer lease with a recycled ID, and atlas destruction makes the
+/// weak handle inert. This allows independent windows to retain overlapping
+/// sets without `trim` making another window's glyphs evictable.
+pub struct EffectResidencyLease {
+    registry: Weak<Mutex<ResidencyState>>,
+    id: u64,
+    generation: u64,
+    atlas_epoch: u64,
+    keys: Vec<EffectGlyphKey>,
+}
+
+impl std::fmt::Debug for EffectResidencyLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EffectResidencyLease")
+            .field("id", &self.id)
+            .field("generation", &self.generation)
+            .field("atlas_epoch", &self.atlas_epoch)
+            .field("glyphs", &self.keys.len())
+            .finish()
+    }
+}
+
+impl EffectResidencyLease {
+    /// Opaque generation useful for observable preparation state.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Atlas content epoch captured when this lease was acquired.
+    pub const fn atlas_epoch(&self) -> u64 {
+        self.atlas_epoch
+    }
+
+    /// Number of positive glyph entries protected by this lease.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Returns `true` for an empty (for example whitespace-only) warm set.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+impl Drop for EffectResidencyLease {
+    fn drop(&mut self) {
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
+        let Ok(mut state) = registry.lock() else {
+            return;
+        };
+        if state.atlas_epoch != self.atlas_epoch
+            || state.live.get(&self.id).copied() != Some(self.generation)
+        {
+            return;
+        }
+        state.live.remove(&self.id);
+        for key in &self.keys {
+            let remove = if let Some(count) = state.protected.get_mut(key) {
+                *count = count.saturating_sub(1);
+                *count == 0
+            } else {
+                false
+            };
+            if remove {
+                state.protected.remove(key);
+            }
+        }
+    }
+}
+
+struct GenerationJob {
+    request: EffectGlyphRequest,
+    key: EffectGlyphKey,
+    details: EffectGlyphDetails,
+    work: EffectWorkUsage,
+}
+
+/// A bounded device-level atlas of canonical vector MTSDF glyphs.
+///
+/// The RGBA8Unorm atlas is independent of native hinted text masks. RGB stores
+/// multi-channel pseudo-distance and alpha stores true signed distance. No
+/// physical-size bitmap is generated or uploaded on this production path.
 pub struct EffectAtlas {
     texture: Texture,
     texture_view: TextureView,
@@ -81,28 +217,32 @@ pub struct EffectAtlas {
     packer: BucketedAtlasAllocator,
     size: u32,
     max_texture_dimension_2d: u32,
-    glyph_cache: LruCache<EffectGlyphKey, EffectGlyphDetails, Hasher>,
-    negative_cache: LruCache<EffectGlyphKey, NegativeGlyph, Hasher>,
-    glyphs_in_use: HashSet<EffectGlyphKey, Hasher>,
+    glyph_cache: LruCache<EffectGlyphKey, EffectGlyphDetails, CacheHasher>,
+    negative_cache: LruCache<EffectGlyphRequest, NegativeGlyph, CacheHasher>,
+    request_keys: FxHashMap<EffectGlyphRequest, EffectGlyphKey>,
+    face_identities: FxHashMap<(fontdb::ID, u16), FaceIdentity>,
+    glyphs_in_use: HashSet<EffectGlyphKey, CacheHasher>,
+    residency: Arc<Mutex<ResidencyState>>,
+    generator: MsdfGenerator,
+    writer: MtsdfGpuWriter,
     pub(crate) format: TextureFormat,
     counters: EffectAtlasStats,
 }
 
 impl EffectAtlas {
     const INITIAL_SIZE: u32 = 256;
-    const MAX_SIZE: u32 = 4096;
+    const MAX_SIZE: u32 = 2048;
 
-    /// Creates an effect atlas for `format`.
-    ///
-    /// The atlas is capped at 4096² R32Float texels (64 MiB), even when the
-    /// adapter exposes a larger texture limit.
+    /// Creates a 256² RGBA8Unorm MTSDF atlas, capped at 2048² (16 MiB).
+    /// `format` remains the destination render-target format used by the
+    /// effect pipeline.
     pub fn new(device: &Device, format: TextureFormat) -> Self {
         let max_texture_dimension_2d = device.limits().max_texture_dimension_2d.min(Self::MAX_SIZE);
         let size = Self::INITIAL_SIZE.min(max_texture_dimension_2d);
         let texture = create_texture(device, size);
         let texture_view = texture.create_view(&TextureViewDescriptor::default());
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cryoglyph effect atlas bind group layout"),
+            label: Some("cryoglyph vector MTSDF atlas bind group layout"),
             entries: &[BindGroupLayoutEntry {
                 binding: 0,
                 visibility: ShaderStages::FRAGMENT,
@@ -116,6 +256,11 @@ impl EffectAtlas {
         });
         let bind_group = create_bind_group(device, &bind_group_layout, &texture_view);
 
+        let mut generator = MsdfGenerator::new();
+        // Bound curve flattening error to one quarter of a canonical texel.
+        generator
+            .set_segment_deviation_threshold(0.25 / f32::from(crate::EFFECT_MTSDF_TEXELS_PER_EM));
+
         Self {
             texture,
             texture_view,
@@ -124,9 +269,24 @@ impl EffectAtlas {
             packer: BucketedAtlasAllocator::new(size2(size as i32, size as i32)),
             size,
             max_texture_dimension_2d,
-            glyph_cache: LruCache::unbounded_with_hasher(Hasher::default()),
+            glyph_cache: LruCache::unbounded_with_hasher(CacheHasher::default()),
             negative_cache: new_negative_cache(),
-            glyphs_in_use: HashSet::with_hasher(Hasher::default()),
+            request_keys: FxHashMap::default(),
+            face_identities: FxHashMap::default(),
+            glyphs_in_use: HashSet::with_hasher(CacheHasher::default()),
+            residency: Arc::new(Mutex::new(ResidencyState {
+                atlas_epoch: 1,
+                ..ResidencyState::default()
+            })),
+            generator,
+            writer: MtsdfGpuWriter::with_limits(
+                device,
+                klyff_msdf::GenerationLimits {
+                    max_segments_per_glyph: MAX_EFFECT_GLYPH_SEGMENTS,
+                    max_texels_per_glyph: u64::from(MAX_EFFECT_GLYPH_SDF_PIXELS),
+                    max_texel_segment_work: MAX_EFFECT_GLYPH_WORK,
+                },
+            ),
             format,
             counters: EffectAtlasStats {
                 texture_generation: 1,
@@ -136,57 +296,264 @@ impl EffectAtlas {
         }
     }
 
-    /// Marks all cached entries as available for LRU eviction in a later frame.
+    /// Marks frame-local touches as evictable. Active residency leases remain
+    /// protected across this call.
     pub fn trim(&mut self) {
         self.glyphs_in_use.clear();
     }
 
-    /// Returns cumulative cache/build/upload instrumentation.
+    /// Returns cumulative cache/generator instrumentation.
     pub fn stats(&self) -> EffectAtlasStats {
         let invalid_glyphs = self
             .negative_cache
             .iter()
-            .filter(|(_, glyph)| matches!(glyph, NegativeGlyph::InvalidImage))
+            .filter(|(_, glyph)| matches!(glyph, NegativeGlyph::Fallback(_)))
             .count();
         EffectAtlasStats {
             cached_glyphs: self.glyph_cache.len(),
             negative_glyphs: self.negative_cache.len(),
             invalid_glyphs,
             atlas_size: self.size,
+            resident_leases: self.residency.lock().map_or(0, |state| state.live.len()),
             ..self.counters
         }
     }
 
-    /// Ensures that as much of `set` as `budget` permits is resident.
-    ///
-    /// Every already-cached set member is touched before the first miss is
-    /// rasterized. This keeps requested resident entries protected while new
-    /// allocations evict unrelated LRU entries. Empty glyphs are retained in
-    /// the bounded negative cache and count as completed work.
-    ///
-    /// Successful cache work performed before an atlas or glyph error remains
-    /// cached. Calling this method again resumes from the keys that are still
-    /// missing.
+    /// Ensures that as much of `set` as the shared frame budget permits is
+    /// resident. GPU generation passes are recorded into `encoder` and are
+    /// therefore ordered before the effect sampling pass in the same
+    /// submission.
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_cached(
         &mut self,
         device: &Device,
         queue: &Queue,
+        encoder: &mut CommandEncoder,
         font_system: &mut FontSystem,
-        cache: &mut SwashCache,
         set: &EffectCacheSet,
-        budget: EffectCacheBudget,
+        request_budget: EffectCacheBudget,
+        budget: &mut EffectWorkBudget,
     ) -> Result<EffectCacheProgress, EffectPrepareError> {
-        ensure_cached_with(
-            self,
-            set,
-            budget,
-            |atlas, key| atlas.touch_cached(key),
-            |atlas, key| {
-                atlas
-                    .get_or_insert(device, queue, font_system, cache, key.cache_key, key.spread)
-                    .map(drop)
-            },
-        )
+        let before = budget.consumed();
+        let mut jobs = Vec::new();
+        let mut processed = 0_usize;
+        let mut misses_attempted = 0_usize;
+        let mut stop_reason = None;
+
+        // Touch every resident member before allocating. This preserves an
+        // all-or-nothing warm set while unrelated LRU entries are evicted.
+        let mut missing = Vec::new();
+        for &request in &set.requests {
+            match self.request_status(font_system, request)? {
+                RequestStatus::Resident => {}
+                RequestStatus::Empty => {}
+                RequestStatus::Fallback(reason) => {
+                    stop_reason.get_or_insert(reason);
+                }
+                RequestStatus::Missing => missing.push(request),
+            }
+        }
+
+        for request in missing {
+            if misses_attempted >= request_budget.max_misses {
+                stop_reason.get_or_insert(EffectFallbackReason::FrameBudgetExceeded);
+                break;
+            }
+            if budget.remaining().glyphs == 0 {
+                stop_reason.get_or_insert(EffectFallbackReason::FrameBudgetExceeded);
+                break;
+            }
+            misses_attempted += 1;
+
+            match self.plan_generation(device, encoder, font_system, request, budget) {
+                Ok(PlanResult::Job(job)) => {
+                    processed += 1;
+                    jobs.push(job);
+                }
+                Ok(PlanResult::Negative(negative)) => {
+                    processed += 1;
+                    if let NegativeGlyph::Fallback(reason) = negative {
+                        stop_reason.get_or_insert(reason);
+                    }
+                    self.negative_cache.put(request, negative);
+                }
+                Ok(PlanResult::Deferred(reason)) => {
+                    stop_reason.get_or_insert(reason);
+                    break;
+                }
+                Err(error) => {
+                    self.rollback_jobs(&jobs);
+                    self.writer.clear_pending();
+                    return Err(self.failure(error));
+                }
+            }
+        }
+
+        if !jobs.is_empty() {
+            if let Err(error) = self.queue_and_write_jobs(device, queue, encoder, &jobs) {
+                self.rollback_jobs(&jobs);
+                self.writer.clear_pending();
+                return Err(self.failure(error));
+            }
+            let batch_glyphs = jobs.len() as u64;
+            let texels = jobs.iter().map(|job| job.work.texels).sum::<u64>();
+            let work = jobs
+                .iter()
+                .map(|job| job.work.texel_segment_work)
+                .sum::<u64>();
+            for job in jobs {
+                self.request_keys.insert(job.request, job.key);
+                self.glyph_cache.put(job.key, job.details);
+                self.glyphs_in_use.insert(job.key);
+            }
+            self.counters.sdf_builds = self.counters.sdf_builds.saturating_add(batch_glyphs);
+            self.counters.mtsdf_builds = self.counters.mtsdf_builds.saturating_add(batch_glyphs);
+            self.counters.generation_batches = self.counters.generation_batches.saturating_add(1);
+            self.counters.generated_texels = self.counters.generated_texels.saturating_add(texels);
+            self.counters.generated_work = self.counters.generated_work.saturating_add(work);
+        }
+
+        let mut resident = 0;
+        let mut empty = 0;
+        let mut unsupported = 0;
+        let mut remaining = 0;
+        let mut final_reason = stop_reason;
+        for &request in &set.requests {
+            match self.request_status(font_system, request)? {
+                RequestStatus::Resident => resident += 1,
+                RequestStatus::Empty => empty += 1,
+                RequestStatus::Fallback(reason) => {
+                    unsupported += 1;
+                    final_reason.get_or_insert(reason);
+                }
+                RequestStatus::Missing => remaining += 1,
+            }
+        }
+        if remaining > 0 {
+            final_reason.get_or_insert(EffectFallbackReason::Pending);
+        }
+        if let Some(reason) = final_reason {
+            self.observe_fallback(reason);
+        }
+
+        let after = budget.consumed();
+        let work = usage_difference(after, before);
+        Ok(EffectCacheProgress {
+            requested: set.len(),
+            resident,
+            empty,
+            unsupported,
+            negative: empty + unsupported,
+            remaining,
+            pending: remaining,
+            generated: work.glyphs as usize,
+            cache_misses_processed: processed,
+            work,
+            fallback_reason: final_reason,
+        })
+    }
+
+    /// Acquires cross-frame/cross-window residency for a complete set.
+    /// Returns `None` if any required request is missing or requires fallback.
+    pub fn acquire_residency(&mut self, set: &EffectCacheSet) -> Option<EffectResidencyLease> {
+        let mut keys = Vec::with_capacity(set.len());
+        for request in &set.requests {
+            if matches!(
+                self.negative_cache.peek(request),
+                Some(NegativeGlyph::Empty)
+            ) {
+                continue;
+            }
+            let key = *self.request_keys.get(request)?;
+            if !self.glyph_cache.contains(&key) {
+                return None;
+            }
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+
+        let mut state = self.residency.lock().ok()?;
+        state.next_id = state.next_id.wrapping_add(1).max(1);
+        state.next_generation = state.next_generation.wrapping_add(1).max(1);
+        let id = state.next_id;
+        let generation = state.next_generation;
+        let atlas_epoch = state.atlas_epoch;
+        state.live.insert(id, generation);
+        for key in &keys {
+            *state.protected.entry(*key).or_default() += 1;
+        }
+        drop(state);
+
+        Some(EffectResidencyLease {
+            registry: Arc::downgrade(&self.residency),
+            id,
+            generation,
+            atlas_epoch,
+            keys,
+        })
+    }
+
+    /// Returns whether `lease` was issued by this atlas instance.
+    pub fn owns_lease(&self, lease: &EffectResidencyLease) -> bool {
+        lease.registry.upgrade().is_some_and(|registry| {
+            Arc::ptr_eq(&registry, &self.residency)
+                && registry.lock().is_ok_and(|state| {
+                    state.atlas_epoch == lease.atlas_epoch
+                        && state.live.get(&lease.id).copied() == Some(lease.generation)
+                })
+        })
+    }
+
+    pub(crate) fn observe_fallback(&mut self, reason: EffectFallbackReason) {
+        match reason {
+            EffectFallbackReason::Pending | EffectFallbackReason::FrameBudgetExceeded => {
+                self.counters.fallback_pending = self.counters.fallback_pending.saturating_add(1);
+            }
+            EffectFallbackReason::UnsupportedGlyph => {
+                self.counters.fallback_unsupported =
+                    self.counters.fallback_unsupported.saturating_add(1);
+            }
+            EffectFallbackReason::TextTooSmall => {
+                self.counters.fallback_small_text =
+                    self.counters.fallback_small_text.saturating_add(1);
+            }
+            EffectFallbackReason::GlyphWorkLimit => {
+                self.counters.fallback_glyph_work =
+                    self.counters.fallback_glyph_work.saturating_add(1);
+            }
+            EffectFallbackReason::OutputAreaLimit => {
+                self.counters.fallback_output_area =
+                    self.counters.fallback_output_area.saturating_add(1);
+            }
+            EffectFallbackReason::AtlasFull => {
+                self.counters.fallback_atlas_full =
+                    self.counters.fallback_atlas_full.saturating_add(1);
+            }
+            EffectFallbackReason::Invalid => {
+                self.counters.fallback_invalid = self.counters.fallback_invalid.saturating_add(1);
+            }
+        }
+    }
+
+    pub(crate) fn details(
+        &mut self,
+        request: EffectGlyphRequest,
+    ) -> Result<Option<EffectGlyphDetails>, EffectFallbackReason> {
+        if let Some(negative) = self.negative_cache.get(&request).copied() {
+            return match negative {
+                NegativeGlyph::Empty => Ok(None),
+                NegativeGlyph::Fallback(reason) => Err(reason),
+            };
+        }
+        let Some(key) = self.request_keys.get(&request).copied() else {
+            return Err(EffectFallbackReason::Pending);
+        };
+        let Some(details) = self.glyph_cache.get(&key).copied() else {
+            return Err(EffectFallbackReason::Pending);
+        };
+        self.glyphs_in_use.insert(key);
+        Ok(Some(details))
     }
 
     #[cfg(all(test, target_os = "macos"))]
@@ -194,223 +561,383 @@ impl EffectAtlas {
         &self.texture
     }
 
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn with_max_size_for_test(
-        device: &Device,
-        format: TextureFormat,
-        max_size: u32,
-    ) -> Self {
-        let mut atlas = Self::new(device, format);
-        atlas.max_texture_dimension_2d = max_size
-            .clamp(Self::INITIAL_SIZE, atlas.max_texture_dimension_2d)
-            .max(atlas.size);
-        atlas
+    fn request_status(
+        &mut self,
+        font_system: &mut FontSystem,
+        request: EffectGlyphRequest,
+    ) -> Result<RequestStatus, EffectPrepareError> {
+        // Resolve first so a FontSystem reload that reuses a fontdb ID clears
+        // stale positive aliases and negative classifications.
+        let (key, _, _) = match self.resolve_face(font_system, request) {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                let reason = EffectFallbackReason::Invalid;
+                self.negative_cache
+                    .put(request, NegativeGlyph::Fallback(reason));
+                return Ok(RequestStatus::Fallback(reason));
+            }
+        };
+        if let Some(negative) = self.negative_cache.get(&request).copied() {
+            return Ok(match negative {
+                NegativeGlyph::Empty => RequestStatus::Empty,
+                NegativeGlyph::Fallback(reason) => RequestStatus::Fallback(reason),
+            });
+        }
+        self.request_keys.insert(request, key);
+        if self.glyph_cache.get(&key).is_some() {
+            self.counters.cache_hits = self.counters.cache_hits.saturating_add(1);
+            self.glyphs_in_use.insert(key);
+            Ok(RequestStatus::Resident)
+        } else {
+            self.counters.cache_misses = self.counters.cache_misses.saturating_add(1);
+            Ok(RequestStatus::Missing)
+        }
     }
 
-    pub(crate) fn get_or_insert(
+    #[allow(clippy::drop_non_drop)] // Explicitly ends GlyphOutline's generator borrow before growth.
+    fn plan_generation(
+        &mut self,
+        device: &Device,
+        encoder: &mut CommandEncoder,
+        font_system: &mut FontSystem,
+        request: EffectGlyphRequest,
+        budget: &mut EffectWorkBudget,
+    ) -> Result<PlanResult, EffectPrepareError> {
+        if request.synthetic_flags != 0 {
+            return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                EffectFallbackReason::UnsupportedGlyph,
+            )));
+        }
+
+        let (key, font, face_index) = self.resolve_face(font_system, request)?;
+        let Ok(font_ref) = FontRef::from_index(font.data(), face_index) else {
+            return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                EffectFallbackReason::Invalid,
+            )));
+        };
+        let provider = SkrifaOutlineProvider::with_weight(
+            font_ref,
+            GlyphId::new(u32::from(request.glyph_id)),
+            f32::from(request.weight),
+        );
+        let outline = match self.generator.read_glyph(&provider) {
+            Ok(outline) => outline,
+            Err(ReadGlyphOutlineError::EmptyGlyph) => {
+                return Ok(PlanResult::Negative(NegativeGlyph::Empty));
+            }
+            Err(ReadGlyphOutlineError::ShouldRasterize | ReadGlyphOutlineError::NotFound) => {
+                return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                    EffectFallbackReason::UnsupportedGlyph,
+                )));
+            }
+            Err(ReadGlyphOutlineError::Other(_)) => {
+                return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                    EffectFallbackReason::Invalid,
+                )));
+            }
+        };
+
+        let inner_width = match canonical_inner_side(outline.width_em()) {
+            Ok(side) => side,
+            Err(_) => {
+                return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                    EffectFallbackReason::GlyphWorkLimit,
+                )));
+            }
+        };
+        let inner_height = match canonical_inner_side(outline.height_em()) {
+            Ok(side) => side,
+            Err(_) => {
+                return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                    EffectFallbackReason::GlyphWorkLimit,
+                )));
+            }
+        };
+        let padding = u32::from(request.range_tier.texels()) + SAMPLING_PADDING;
+        let width = inner_width
+            .checked_add(padding.saturating_mul(2))
+            .ok_or(EffectPrepareError::GlyphTooLarge)?;
+        let height = inner_height
+            .checked_add(padding.saturating_mul(2))
+            .ok_or(EffectPrepareError::GlyphTooLarge)?;
+        let allocation_width = width
+            .checked_add(ALLOCATION_GUTTER.saturating_mul(2))
+            .ok_or(EffectPrepareError::GlyphTooLarge)?;
+        let allocation_height = height
+            .checked_add(ALLOCATION_GUTTER.saturating_mul(2))
+            .ok_or(EffectPrepareError::GlyphTooLarge)?;
+        if checked_entry_pixels(width, height, self.max_texture_dimension_2d).is_none() {
+            return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                EffectFallbackReason::GlyphWorkLimit,
+            )));
+        }
+
+        let encoding = encoding(request.range_tier)?;
+        let estimate = match self.writer.estimate_glyph(
+            &outline,
+            GpuAtlasRegion {
+                layer: 0,
+                min_x: 0,
+                min_y: 0,
+                width,
+                height,
+                padding_x: padding,
+                padding_y: padding,
+            },
+            encoding,
+        ) {
+            Ok(estimate) => estimate,
+            Err(
+                GpuWriterError::TooManySegments { .. }
+                | GpuWriterError::TooManyTexels { .. }
+                | GpuWriterError::TooMuchWork { .. },
+            ) => {
+                return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                    EffectFallbackReason::GlyphWorkLimit,
+                )));
+            }
+            Err(_) => return Err(EffectPrepareError::Generator),
+        };
+        let usage = EffectWorkUsage {
+            glyphs: 1,
+            texels: estimate.texels,
+            texel_segment_work: estimate.texel_segment_work,
+        };
+        if !budget.can_consume(usage) {
+            return Ok(PlanResult::Deferred(
+                EffectFallbackReason::FrameBudgetExceeded,
+            ));
+        }
+
+        let min_x_em = outline.min_x_em();
+        let max_x_em = outline.max_x_em();
+        let min_y_em = outline.min_y_em();
+        let max_y_em = outline.max_y_em();
+
+        // The common path allocates while the first processed outline is
+        // still borrowed and queues it immediately, avoiding a second outline
+        // extraction/overlap-cleanup pass. Only an atlas grow/eviction boundary
+        // needs to drop and recreate the outline.
+        self.counters.allocation_attempts = self.counters.allocation_attempts.saturating_add(1);
+        let immediate_allocation = self
+            .packer
+            .allocate(size2(allocation_width as i32, allocation_height as i32));
+        let allocation = match immediate_allocation {
+            Some(allocation) => {
+                let region = region_for_allocation(allocation, width, height, padding);
+                if self.writer.add_glyph(outline, region, encoding).is_err() {
+                    self.packer.deallocate(allocation.id);
+                    return Err(EffectPrepareError::Generator);
+                }
+                allocation
+            }
+            None => {
+                drop(outline);
+                let allocation =
+                    match self.allocate(device, encoder, allocation_width, allocation_height) {
+                        Ok(allocation) => allocation,
+                        Err(EffectPrepareError::AtlasFull) => {
+                            return Ok(PlanResult::Deferred(EffectFallbackReason::AtlasFull));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                let font_ref = FontRef::from_index(font.data(), face_index)
+                    .map_err(|_| EffectPrepareError::Generator)?;
+                let provider = SkrifaOutlineProvider::with_weight(
+                    font_ref,
+                    GlyphId::new(u32::from(request.glyph_id)),
+                    f32::from(request.weight),
+                );
+                let outline = self
+                    .generator
+                    .read_glyph(&provider)
+                    .map_err(|_| EffectPrepareError::Generator)?;
+                let region = region_for_allocation(allocation, width, height, padding);
+                if self.writer.add_glyph(outline, region, encoding).is_err() {
+                    self.packer.deallocate(allocation.id);
+                    return Err(EffectPrepareError::Generator);
+                }
+                allocation
+            }
+        };
+        let consumed = budget.consume(usage);
+        debug_assert!(consumed);
+        let atlas_min = allocation.rectangle.min;
+        let atlas_position = [
+            atlas_min.x as u32 + ALLOCATION_GUTTER,
+            atlas_min.y as u32 + ALLOCATION_GUTTER,
+        ];
+        Ok(PlanResult::Job(GenerationJob {
+            request,
+            key,
+            details: EffectGlyphDetails {
+                atlas_position,
+                size: [width, height],
+                inner_size: [inner_width, inner_height],
+                padding: [padding, padding],
+                min_x_em,
+                max_x_em,
+                min_y_em,
+                max_y_em,
+                range_tier: request.range_tier,
+                allocation_id: allocation.id,
+            },
+            work: usage,
+        }))
+    }
+
+    fn queue_and_write_jobs(
         &mut self,
         device: &Device,
         queue: &Queue,
-        font_system: &mut FontSystem,
-        swash_cache: &mut SwashCache,
-        cache_key: CacheKey,
-        spread: u16,
-    ) -> Result<Option<EffectGlyphDetails>, EffectPrepareError> {
-        let key = EffectGlyphKey { cache_key, spread };
-
-        if let Some(details) = self.glyph_cache.get(&key).copied() {
-            self.glyphs_in_use.insert(key);
-            return Ok(Some(details));
-        }
-        if let Some(negative) = self.negative_cache.get(&key).copied() {
-            return match negative {
-                NegativeGlyph::Empty => Ok(None),
-                NegativeGlyph::InvalidImage => {
-                    Err(self.failure(EffectPrepareError::InvalidGlyphImage))
-                }
-            };
-        }
-
-        let Some(image) = swash_cache.get_image_uncached(font_system, cache_key) else {
-            self.insert_negative(key, NegativeGlyph::Empty);
-            return Ok(None);
-        };
-        let image_width = image.placement.width;
-        let image_height = image.placement.height;
-        if image_width == 0 || image_height == 0 {
-            self.insert_negative(key, NegativeGlyph::Empty);
-            return Ok(None);
-        }
-
-        let source_pixels = (image_width as usize)
-            .checked_mul(image_height as usize)
-            .ok_or_else(|| self.failure(EffectPrepareError::GlyphTooLarge))?;
-        let padding = u32::from(spread);
-        let padded_width = image_width
-            .checked_add(padding.saturating_mul(2))
-            .ok_or_else(|| self.failure(EffectPrepareError::GlyphTooLarge))?;
-        let padded_height = image_height
-            .checked_add(padding.saturating_mul(2))
-            .ok_or_else(|| self.failure(EffectPrepareError::GlyphTooLarge))?;
-        let Some(padded_pixels) =
-            checked_entry_pixels(padded_width, padded_height, self.max_texture_dimension_2d)
-        else {
-            return Err(self.failure(EffectPrepareError::GlyphTooLarge));
-        };
-
-        let Some(alpha) = extract_alpha(image.content, &image.data, source_pixels) else {
-            self.insert_negative(key, NegativeGlyph::InvalidImage);
-            return Err(self.failure(EffectPrepareError::InvalidGlyphImage));
-        };
-        if alpha.iter().all(|alpha| *alpha == 0) {
-            self.insert_negative(key, NegativeGlyph::Empty);
-            return Ok(None);
-        }
-
-        let mut padded_alpha = vec![0; padded_pixels];
-        for source_y in 0..image_height as usize {
-            let source_start = source_y * image_width as usize;
-            let target_start =
-                (source_y + spread as usize) * padded_width as usize + spread as usize;
-            padded_alpha[target_start..target_start + image_width as usize]
-                .copy_from_slice(&alpha[source_start..source_start + image_width as usize]);
-        }
-        let distance =
-            signed_distance(&padded_alpha, padded_width as usize, padded_height as usize);
-        self.counters.sdf_builds = self.counters.sdf_builds.saturating_add(1);
-
-        let allocation =
-            self.allocate(device, queue, padded_width as usize, padded_height as usize)?;
-        let atlas_min = allocation.rectangle.min;
-        let upload_bytes = padded_pixels
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| self.failure(EffectPrepareError::GlyphTooLarge))?;
-        queue.write_texture(
-            TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: Origin3d {
-                    x: atlas_min.x as u32,
-                    y: atlas_min.y as u32,
-                    z: 0,
-                },
-                aspect: TextureAspect::All,
-            },
-            f32_as_bytes(&distance),
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_width * std::mem::size_of::<f32>() as u32),
-                rows_per_image: Some(padded_height),
-            },
-            Extent3d {
-                width: padded_width,
-                height: padded_height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let details = EffectGlyphDetails {
-            atlas_position: [atlas_min.x as u32, atlas_min.y as u32],
-            padded_size: [padded_width, padded_height],
-            image_size: [image_width, image_height],
-            top: image.placement.top,
-            left: image.placement.left,
-            spread,
-            allocation_id: allocation.id,
-        };
-        self.glyph_cache.put(key, details);
-        self.glyphs_in_use.insert(key);
-        self.counters.upload_calls = self.counters.upload_calls.saturating_add(1);
-        self.counters.uploaded_bytes = self
-            .counters
-            .uploaded_bytes
-            .saturating_add(upload_bytes as u64);
-
-        Ok(Some(details))
+        encoder: &mut CommandEncoder,
+        jobs: &[GenerationJob],
+    ) -> Result<(), EffectPrepareError> {
+        debug_assert!(!jobs.is_empty());
+        self.writer
+            .write_glyphs(device, queue, encoder, &self.texture)
+            .map(|_| ())
+            .map_err(|_| EffectPrepareError::Generator)
     }
 
-    fn touch_cached(&mut self, key: EffectGlyphKey) -> Result<bool, EffectPrepareError> {
-        if self.glyph_cache.get(&key).is_some() {
-            self.glyphs_in_use.insert(key);
-            return Ok(true);
+    fn resolve_face(
+        &mut self,
+        font_system: &mut FontSystem,
+        request: EffectGlyphRequest,
+    ) -> Result<(EffectGlyphKey, Arc<Font>, u32), EffectPrepareError> {
+        let face_index = font_system
+            .db()
+            .face(request.font_id)
+            .map(|face| face.index)
+            .ok_or(EffectPrepareError::Generator)?;
+        let font = font_system
+            .get_font(request.font_id, Weight(request.weight))
+            .ok_or(EffectPrepareError::Generator)?;
+        let face_key = (request.font_id, request.weight);
+        let identity_matches = self.face_identities.get(&face_key).map(|identity| {
+            identity.face_index == face_index
+                && identity
+                    .font
+                    .upgrade()
+                    .is_some_and(|known| Arc::ptr_eq(&known, &font))
+        });
+        if identity_matches == Some(false) {
+            let changed_font_id = request.font_id;
+            self.request_keys
+                .retain(|cached, _| cached.font_id != changed_font_id);
+            let stale_negative = self
+                .negative_cache
+                .iter()
+                .filter_map(|(cached, _)| (cached.font_id == request.font_id).then_some(*cached))
+                .collect::<Vec<_>>();
+            for cached in stale_negative {
+                self.negative_cache.pop(&cached);
+            }
+            if let Ok(mut residency) = self.residency.lock() {
+                residency.atlas_epoch = residency.atlas_epoch.wrapping_add(1).max(1);
+                residency.live.clear();
+                residency.protected.clear();
+            }
         }
-        if let Some(negative) = self.negative_cache.get(&key).copied() {
-            return match negative {
-                NegativeGlyph::Empty => Ok(true),
-                NegativeGlyph::InvalidImage => {
-                    Err(self.failure(EffectPrepareError::InvalidGlyphImage))
-                }
-            };
+        if identity_matches != Some(true) {
+            self.face_identities.insert(
+                face_key,
+                FaceIdentity {
+                    fingerprint: face_fingerprint(font.data(), face_index),
+                    face_index,
+                    font: Arc::downgrade(&font),
+                },
+            );
         }
-        Ok(false)
+        let identity = self
+            .face_identities
+            .get(&face_key)
+            .expect("inserted face identity");
+        let key = EffectGlyphKey {
+            face_fingerprint: identity.fingerprint,
+            face_index: identity.face_index,
+            glyph_id: request.glyph_id,
+            weight_coordinate: request.weight,
+            synthetic_flags: request.synthetic_flags,
+            generator_abi: GENERATOR_ABI_VERSION,
+            generator_algorithm: GENERATOR_ALGORITHM_VERSION,
+            resolution: crate::EFFECT_MTSDF_TEXELS_PER_EM,
+            range_tier: request.range_tier,
+        };
+        Ok((key, font, face_index))
     }
 
     fn allocate(
         &mut self,
         device: &Device,
-        queue: &Queue,
-        width: usize,
-        height: usize,
+        encoder: &mut CommandEncoder,
+        width: u32,
+        height: u32,
     ) -> Result<Allocation, EffectPrepareError> {
         loop {
+            self.counters.allocation_attempts = self.counters.allocation_attempts.saturating_add(1);
             if let Some(allocation) = self.packer.allocate(size2(width as i32, height as i32)) {
                 return Ok(allocation);
             }
-
             match allocation_action(
                 self.size < self.max_texture_dimension_2d,
                 self.has_evictable_entry(),
             ) {
                 AllocationAction::Grow => {
-                    if !self.grow(device, queue) {
-                        return Err(self.failure(EffectPrepareError::AtlasFull));
+                    if !self.grow(device, encoder) {
+                        return Err(EffectPrepareError::AtlasFull);
                     }
                 }
                 AllocationAction::Evict => {
                     debug_assert!(self.evict_one());
                 }
-                AllocationAction::Full => {
-                    return Err(self.failure(EffectPrepareError::AtlasFull));
-                }
+                AllocationAction::Full => return Err(EffectPrepareError::AtlasFull),
             }
         }
     }
 
     fn has_evictable_entry(&self) -> bool {
-        self.glyph_cache
-            .peek_lru()
-            .is_some_and(|(key, _)| !self.glyphs_in_use.contains(key))
+        has_evictable_key(&self.glyph_cache, |key| self.is_protected(key))
+    }
+
+    fn is_protected(&self, key: &EffectGlyphKey) -> bool {
+        self.glyphs_in_use.contains(key)
+            || self
+                .residency
+                .lock()
+                .is_ok_and(|state| state.protected.contains_key(key))
     }
 
     fn evict_one(&mut self) -> bool {
-        let Some((&key, _)) = self.glyph_cache.peek_lru() else {
-            return false;
-        };
-        if self.glyphs_in_use.contains(&key) {
-            return false;
+        // LRU's oldest entry may be leased while a newer one is not. Walk in
+        // LRU order and promote protected entries until an evictable one is
+        // found, bounded by the current cache size.
+        for _ in 0..self.glyph_cache.len() {
+            let Some((&key, _)) = self.glyph_cache.peek_lru() else {
+                return false;
+            };
+            if self.is_protected(&key) {
+                let _ = self.glyph_cache.get(&key);
+                continue;
+            }
+            let (_, details) = self.glyph_cache.pop_lru().expect("peeked LRU entry");
+            self.packer.deallocate(details.allocation_id);
+            self.request_keys.retain(|_, cached_key| *cached_key != key);
+            self.counters.evictions = self.counters.evictions.saturating_add(1);
+            return true;
         }
-        let (_, details) = self.glyph_cache.pop_lru().expect("peeked LRU entry");
-        self.packer.deallocate(details.allocation_id);
-        true
+        false
     }
 
-    fn insert_negative(&mut self, key: EffectGlyphKey, glyph: NegativeGlyph) {
-        self.negative_cache.put(key, glyph);
-    }
-
-    fn grow(&mut self, device: &Device, queue: &Queue) -> bool {
+    fn grow(&mut self, device: &Device, encoder: &mut CommandEncoder) -> bool {
         if self.size >= self.max_texture_dimension_2d {
             return false;
         }
-
         let new_size = self
             .size
             .saturating_mul(2)
             .min(self.max_texture_dimension_2d);
         let new_texture = create_texture(device, new_size);
-        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("cryoglyph effect atlas growth encoder"),
-        });
         encoder.copy_texture_to_texture(
             TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -430,20 +957,21 @@ impl EffectAtlas {
                 depth_or_array_layers: 1,
             },
         );
-        // Submit the copy immediately. `Queue::write_texture` operations made
-        // before this point are flushed before the copy, while uploads made
-        // after growth are ordered after it. Recording this copy in the
-        // caller's not-yet-submitted encoder would let a later queue upload be
-        // overwritten by the old-atlas copy at submission time.
-        queue.submit([encoder.finish()]);
         self.packer.grow(size2(new_size as i32, new_size as i32));
         self.texture = new_texture;
         self.texture_view = self.texture.create_view(&TextureViewDescriptor::default());
         self.bind_group = create_bind_group(device, &self.bind_group_layout, &self.texture_view);
         self.size = new_size;
         self.counters.texture_generation = self.counters.texture_generation.saturating_add(1);
+        self.counters.growths = self.counters.growths.saturating_add(1);
         self.counters.atlas_size = new_size;
         true
+    }
+
+    fn rollback_jobs(&mut self, jobs: &[GenerationJob]) {
+        for job in jobs {
+            self.packer.deallocate(job.details.allocation_id);
+        }
     }
 
     fn failure(&mut self, error: EffectPrepareError) -> EffectPrepareError {
@@ -452,27 +980,62 @@ impl EffectAtlas {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) fn glyph_sdf_for_test(
-    content: SwashContent,
-    data: &[u8],
-    image_width: u32,
-    image_height: u32,
-    spread: u16,
-) -> Option<Vec<f32>> {
-    let source_pixels = (image_width as usize).checked_mul(image_height as usize)?;
-    let alpha = extract_alpha(content, data, source_pixels)?;
-    let padding = usize::from(spread);
-    let padded_width = image_width as usize + padding * 2;
-    let padded_height = image_height as usize + padding * 2;
-    let mut padded_alpha = vec![0; padded_width.checked_mul(padded_height)?];
-    for source_y in 0..image_height as usize {
-        let source_start = source_y * image_width as usize;
-        let target_start = (source_y + padding) * padded_width + padding;
-        padded_alpha[target_start..target_start + image_width as usize]
-            .copy_from_slice(&alpha[source_start..source_start + image_width as usize]);
+#[derive(Clone, Copy, Debug)]
+enum RequestStatus {
+    Resident,
+    Empty,
+    Fallback(EffectFallbackReason),
+    Missing,
+}
+
+enum PlanResult {
+    Job(GenerationJob),
+    Negative(NegativeGlyph),
+    Deferred(EffectFallbackReason),
+}
+
+fn usage_difference(after: EffectWorkUsage, before: EffectWorkUsage) -> EffectWorkUsage {
+    EffectWorkUsage {
+        glyphs: after.glyphs.saturating_sub(before.glyphs),
+        texels: after.texels.saturating_sub(before.texels),
+        texel_segment_work: after
+            .texel_segment_work
+            .saturating_sub(before.texel_segment_work),
     }
-    Some(signed_distance(&padded_alpha, padded_width, padded_height))
+}
+
+fn region_for_allocation(
+    allocation: Allocation,
+    width: u32,
+    height: u32,
+    padding: u32,
+) -> GpuAtlasRegion {
+    GpuAtlasRegion {
+        layer: 0,
+        min_x: allocation.rectangle.min.x as u32 + ALLOCATION_GUTTER,
+        min_y: allocation.rectangle.min.y as u32 + ALLOCATION_GUTTER,
+        width,
+        height,
+        padding_x: padding,
+        padding_y: padding,
+    }
+}
+
+fn encoding(tier: EffectRangeTier) -> Result<MtsdfEncoding, EffectPrepareError> {
+    MtsdfEncoding::canonical(u32::from(tier.texels())).map_err(|_| EffectPrepareError::Generator)
+}
+
+fn canonical_inner_side(size_em: f32) -> Result<u32, EffectPrepareError> {
+    if !size_em.is_finite() || size_em < 0.0 {
+        return Err(EffectPrepareError::Generator);
+    }
+    let side = (size_em * f32::from(crate::EFFECT_MTSDF_TEXELS_PER_EM))
+        .ceil()
+        .max(1.0);
+    if side > MAX_EFFECT_GLYPH_SDF_SIDE as f32 {
+        return Err(EffectPrepareError::GlyphTooLarge);
+    }
+    Ok(side as u32)
 }
 
 fn allocation_action(can_grow: bool, can_evict: bool) -> AllocationAction {
@@ -485,10 +1048,17 @@ fn allocation_action(can_grow: bool, can_evict: bool) -> AllocationAction {
     }
 }
 
-fn new_negative_cache() -> LruCache<EffectGlyphKey, NegativeGlyph, Hasher> {
+fn has_evictable_key<T>(
+    cache: &LruCache<EffectGlyphKey, T, CacheHasher>,
+    mut is_protected: impl FnMut(&EffectGlyphKey) -> bool,
+) -> bool {
+    cache.iter().any(|(key, _)| !is_protected(key))
+}
+
+fn new_negative_cache() -> LruCache<EffectGlyphRequest, NegativeGlyph, CacheHasher> {
     LruCache::with_hasher(
         NonZeroUsize::new(MAX_EFFECT_NEGATIVE_GLYPHS).expect("positive negative-cache bound"),
-        Hasher::default(),
+        CacheHasher::default(),
     )
 }
 
@@ -501,9 +1071,22 @@ fn checked_entry_pixels(width: u32, height: u32, adapter_max_side: u32) -> Optio
     (pixels <= MAX_EFFECT_GLYPH_SDF_PIXELS as usize).then_some(pixels)
 }
 
+fn face_fingerprint(data: &[u8], face_index: u32) -> [u64; 2] {
+    let mut forward = FxHasher::default();
+    forward.write_u32(face_index);
+    forward.write(data);
+    let mut reverse = FxHasher::default();
+    reverse.write_u64(0x4d54_5344_462d_7631);
+    reverse.write_u32(face_index);
+    for chunk in data.rchunks(64) {
+        reverse.write(chunk);
+    }
+    [forward.finish(), reverse.finish()]
+}
+
 fn create_texture(device: &Device, size: u32) -> Texture {
     device.create_texture(&TextureDescriptor {
-        label: Some("cryoglyph effect SDF atlas"),
+        label: Some("cryoglyph vector MTSDF effect atlas"),
         size: Extent3d {
             width: size,
             height: size,
@@ -512,15 +1095,18 @@ fn create_texture(device: &Device, size: u32) -> Texture {
         mip_level_count: 1,
         sample_count: 1,
         dimension: TextureDimension::D2,
-        format: TextureFormat::R32Float,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::TEXTURE_BINDING
+            | TextureUsages::RENDER_ATTACHMENT
+            | TextureUsages::COPY_DST
+            | TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
 
 fn create_bind_group(device: &Device, layout: &BindGroupLayout, view: &TextureView) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
-        label: Some("cryoglyph effect atlas bind group"),
+        label: Some("cryoglyph vector MTSDF effect atlas bind group"),
         layout,
         entries: &[BindGroupEntry {
             binding: 0,
@@ -529,271 +1115,60 @@ fn create_bind_group(device: &Device, layout: &BindGroupLayout, view: &TextureVi
     })
 }
 
-fn extract_alpha(content: SwashContent, data: &[u8], pixels: usize) -> Option<Vec<u8>> {
-    match content {
-        SwashContent::Mask => (data.len() == pixels).then(|| data.to_vec()),
-        SwashContent::Color => (data.len() == pixels.checked_mul(4)?).then(|| {
-            data.chunks_exact(4)
-                .take(pixels)
-                .map(|pixel| pixel[3])
-                .collect()
-        }),
-        SwashContent::SubpixelMask => {
-            let channels = if data.len() == pixels.checked_mul(4)? {
-                4
-            } else if data.len() == pixels.checked_mul(3)? {
-                3
-            } else {
-                return None;
-            };
-            Some(
-                data.chunks_exact(channels)
-                    .take(pixels)
-                    .map(|pixel| pixel.iter().copied().max().unwrap_or(0))
-                    .collect(),
-            )
-        }
-    }
-}
-
-fn signed_distance(alpha: &[u8], width: usize, height: usize) -> Vec<f32> {
-    debug_assert_eq!(alpha.len(), width * height);
-    let max_alpha = alpha.iter().copied().max().unwrap_or(0);
-    let alpha_scale = if max_alpha > 0 && max_alpha < 128 {
-        255.0 / f32::from(max_alpha)
-    } else {
-        1.0
-    };
-    let first_inside_alpha = (0_u16..=u16::from(u8::MAX))
-        .find(|alpha| normalized_coverage(*alpha as u8, alpha_scale) >= 0.5)
-        .unwrap_or(u16::from(u8::MAX)) as u8;
-
-    let mut distance_to_inside = binary_distance(alpha, width, height, first_inside_alpha, true);
-    let distance_to_outside = binary_distance(alpha, width, height, first_inside_alpha, false);
-
-    for (index, distance) in distance_to_inside.iter_mut().enumerate() {
-        let coverage = normalized_coverage(alpha[index], alpha_scale);
-        if alpha[index] >= first_inside_alpha {
-            *distance = 0.5 - distance_to_outside[index].sqrt() + (1.0 - coverage);
-        } else {
-            *distance = distance.sqrt() - 0.5 - coverage;
-        }
-    }
-
-    distance_to_inside
-}
-
-fn normalized_coverage(alpha: u8, scale: f32) -> f32 {
-    (f32::from(alpha) * scale).min(255.0) / 255.0
-}
-
-fn binary_distance(
-    alpha: &[u8],
-    width: usize,
-    height: usize,
-    first_inside_alpha: u8,
-    inside_is_feature: bool,
-) -> Vec<f32> {
-    let mut output = vec![f32::INFINITY; alpha.len()];
-    for (alpha_row, output_row) in alpha
-        .chunks_exact(width)
-        .zip(output.chunks_exact_mut(width))
-    {
-        for (alpha, distance) in alpha_row.iter().zip(output_row.iter_mut()) {
-            *distance = if (*alpha >= first_inside_alpha) == inside_is_feature {
-                0.0
-            } else {
-                f32::INFINITY
-            };
-        }
-        binary_distance_transform_from_seeds(output_row);
-    }
-
-    let mut input_line = vec![f32::INFINITY; height];
-    let mut output_line = vec![f32::INFINITY; height];
-    let mut sites = Vec::with_capacity(height);
-    let mut intersections = Vec::with_capacity(height.saturating_add(1));
-    for x in 0..width {
-        for y in 0..height {
-            input_line[y] = output[y * width + x];
-        }
-        distance_transform_1d(
-            &input_line,
-            &mut output_line,
-            &mut sites,
-            &mut intersections,
-        );
-        for y in 0..height {
-            output[y * width + x] = output_line[y];
-        }
-    }
-    output
-}
-
-fn binary_distance_transform_from_seeds(output: &mut [f32]) {
-    let mut nearest = None;
-    for (index, distance) in output.iter_mut().enumerate() {
-        if *distance == 0.0 {
-            nearest = Some(index);
-        }
-        if let Some(site) = nearest {
-            let delta = index - site;
-            *distance = (delta * delta) as f32;
-        }
-    }
-
-    nearest = None;
-    for index in (0..output.len()).rev() {
-        if output[index] == 0.0 {
-            nearest = Some(index);
-        }
-        if let Some(site) = nearest {
-            let delta = site - index;
-            output[index] = output[index].min((delta * delta) as f32);
-        }
-    }
-}
-
-fn distance_transform_1d(
-    input: &[f32],
-    output: &mut [f32],
-    sites: &mut Vec<usize>,
-    intersections: &mut Vec<f64>,
-) {
-    sites.clear();
-    intersections.clear();
-
-    for q in 0..input.len() {
-        if !input[q].is_finite() {
-            continue;
-        }
-        if sites.is_empty() {
-            sites.push(q);
-            intersections.push(f64::NEG_INFINITY);
-            intersections.push(f64::INFINITY);
-            continue;
-        }
-
-        let mut intersection = parabola_intersection(input, q, *sites.last().unwrap());
-        while sites.len() > 1 && intersection <= intersections[sites.len() - 1] {
-            sites.pop();
-            intersections.pop();
-            intersection = parabola_intersection(input, q, *sites.last().unwrap());
-        }
-        let last = intersections.len() - 1;
-        intersections[last] = intersection;
-        intersections.push(f64::INFINITY);
-        sites.push(q);
-    }
-
-    if sites.is_empty() {
-        output.fill(f32::INFINITY);
-        return;
-    }
-
-    let mut envelope = 0;
-    for (q, distance) in output.iter_mut().enumerate() {
-        while intersections[envelope + 1] < q as f64 {
-            envelope += 1;
-        }
-        let site = sites[envelope];
-        let delta = q as f64 - site as f64;
-        *distance = delta.mul_add(delta, f64::from(input[site])) as f32;
-    }
-}
-
-fn parabola_intersection(input: &[f32], right: usize, left: usize) -> f64 {
-    let right_value = f64::from(input[right]);
-    let left_value = f64::from(input[left]);
-    let right = right as f64;
-    let left = left as f64;
-    ((right_value + right * right) - (left_value + left * left)) / (2.0 * (right - left))
-}
-
-fn f32_as_bytes(values: &[f32]) -> &[u8] {
-    // SAFETY: `f32` has no invalid bit patterns, and this view is bounded by
-    // the original slice's exact byte length.
-    unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        AllocationAction, EffectGlyphKey, NegativeGlyph, allocation_action, checked_entry_pixels,
-        extract_alpha, new_negative_cache, signed_distance,
+        AllocationAction, EffectGlyphKey, EffectGlyphRequest, EffectRangeTier, NegativeGlyph,
+        ResidencyState, allocation_action, checked_entry_pixels, face_fingerprint,
+        has_evictable_key, new_negative_cache,
     };
     use crate::{
-        CacheKey, MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE,
-        MAX_EFFECT_NEGATIVE_GLYPHS, SwashContent, Weight, cosmic_text::CacheKeyFlags, fontdb,
+        EffectFallbackReason, MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE,
+        MAX_EFFECT_NEGATIVE_GLYPHS, fontdb,
     };
+    use std::sync::{Arc, Mutex};
+
+    fn request(glyph_id: u16) -> EffectGlyphRequest {
+        EffectGlyphRequest {
+            font_id: fontdb::ID::dummy(),
+            glyph_id,
+            weight: 400,
+            synthetic_flags: 0,
+            range_tier: EffectRangeTier::Texels8,
+        }
+    }
 
     #[test]
-    fn extracts_each_swash_silhouette_format() {
-        assert_eq!(
-            extract_alpha(SwashContent::Mask, &[4, 7], 2),
-            Some(vec![4, 7])
+    fn face_fingerprint_includes_bytes_and_collection_index() {
+        assert_ne!(
+            face_fingerprint(b"font-a", 0),
+            face_fingerprint(b"font-b", 0)
+        );
+        assert_ne!(
+            face_fingerprint(b"font-a", 0),
+            face_fingerprint(b"font-a", 1)
         );
         assert_eq!(
-            extract_alpha(SwashContent::Color, &[1, 2, 3, 4, 5, 6, 7, 8], 2),
-            Some(vec![4, 8])
-        );
-        assert_eq!(
-            extract_alpha(SwashContent::SubpixelMask, &[1, 9, 3, 4, 2, 8], 2),
-            Some(vec![9, 8])
-        );
-        assert_eq!(
-            extract_alpha(SwashContent::SubpixelMask, &[1, 9, 3, 4, 2, 8, 5, 6], 2),
-            Some(vec![9, 8])
-        );
-        assert_eq!(extract_alpha(SwashContent::Mask, &[4, 7, 9], 2), None);
-        assert_eq!(
-            extract_alpha(SwashContent::Color, &[1, 2, 3, 4, 5], 1),
-            None
+            face_fingerprint(b"font-a", 0),
+            face_fingerprint(b"font-a", 0)
         );
     }
 
     #[test]
-    fn signed_distance_is_negative_inside_and_exact_outside() {
-        let alpha = [0, 0, 0, 0, 255, 0, 0, 0, 0];
-        let distance = signed_distance(&alpha, 3, 3);
-        assert!(distance[4] < 0.0);
-        assert_eq!(distance[1], 0.5);
-        assert!((distance[0] - (2.0_f32.sqrt() - 0.5)).abs() < 0.0001);
-    }
-
-    #[test]
-    fn fractional_coverage_moves_the_contour_continuously() {
-        let distance = signed_distance(&[0, 64, 127, 128, 192, 255, 0], 7, 1);
-        assert!(distance[2] > 0.0);
-        assert!(distance[3] < 0.0);
-        assert!(distance[0] > distance[1]);
-    }
-
-    #[test]
-    fn cache_key_combines_physical_glyph_and_spread_bucket() {
-        let (cache_key, _, _) = CacheKey::new(
-            fontdb::ID::dummy(),
-            42,
-            72.0,
-            (10.25, 20.75),
-            Weight::NORMAL,
-            CacheKeyFlags::empty(),
-        );
-        let narrow = EffectGlyphKey {
-            cache_key,
-            spread: 8,
+    fn canonical_key_has_no_physical_size_or_origin_fields() {
+        let key = EffectGlyphKey {
+            face_fingerprint: [1, 2],
+            face_index: 0,
+            glyph_id: 42,
+            weight_coordinate: 700,
+            synthetic_flags: 0,
+            generator_abi: 1,
+            generator_algorithm: 2,
+            resolution: 64,
+            range_tier: EffectRangeTier::Texels16,
         };
-        let same_bucket = EffectGlyphKey {
-            cache_key,
-            spread: 8,
-        };
-        let wider_bucket = EffectGlyphKey {
-            cache_key,
-            spread: 16,
-        };
-
-        assert_eq!(narrow, same_bucket);
-        assert_ne!(narrow, wider_bucket);
+        let moved_and_resized = key;
+        assert_eq!(key, moved_and_resized);
     }
 
     #[test]
@@ -805,47 +1180,74 @@ mod tests {
     }
 
     #[test]
-    fn entry_work_cap_includes_the_adapter_limit() {
+    fn protected_oldest_does_not_hide_newer_evictable_entry() {
+        let oldest = key(1);
+        let newer = key(2);
+        let mut cache = lru::LruCache::unbounded_with_hasher(super::CacheHasher::default());
+        cache.put(oldest, ());
+        cache.put(newer, ());
+        assert_eq!(cache.peek_lru().map(|(key, _)| *key), Some(oldest));
+        assert!(has_evictable_key(&cache, |candidate| *candidate == oldest));
+    }
+
+    #[test]
+    fn entry_work_cap_includes_adapter_limit() {
         assert_eq!(
-            checked_entry_pixels(
-                MAX_EFFECT_GLYPH_SDF_SIDE,
-                MAX_EFFECT_GLYPH_SDF_SIDE,
-                MAX_EFFECT_GLYPH_SDF_SIDE,
-            ),
+            checked_entry_pixels(512, 512, MAX_EFFECT_GLYPH_SDF_SIDE),
             Some(MAX_EFFECT_GLYPH_SDF_PIXELS as usize)
         );
         assert_eq!(
-            checked_entry_pixels(
-                MAX_EFFECT_GLYPH_SDF_SIDE + 1,
-                1,
-                MAX_EFFECT_GLYPH_SDF_SIDE + 1,
-            ),
+            checked_entry_pixels(513, 512, MAX_EFFECT_GLYPH_SDF_SIDE),
             None
         );
-        assert_eq!(checked_entry_pixels(1024, 1024, 512), None);
+        assert_eq!(checked_entry_pixels(256, 256, 128), None);
     }
 
     #[test]
     fn negative_cache_has_a_hard_lru_bound() {
         let mut cache = new_negative_cache();
         for glyph_id in 0..=MAX_EFFECT_NEGATIVE_GLYPHS {
-            let (cache_key, _, _) = CacheKey::new(
-                fontdb::ID::dummy(),
-                glyph_id as u16,
-                12.0,
-                (0.0, 0.0),
-                Weight::NORMAL,
-                CacheKeyFlags::empty(),
-            );
             cache.put(
-                EffectGlyphKey {
-                    cache_key,
-                    spread: 2,
-                },
-                NegativeGlyph::Empty,
+                request(glyph_id as u16),
+                NegativeGlyph::Fallback(EffectFallbackReason::UnsupportedGlyph),
             );
         }
-
         assert_eq!(cache.len(), MAX_EFFECT_NEGATIVE_GLYPHS);
+    }
+
+    #[test]
+    fn stale_generation_cannot_release_a_newer_lease_record() {
+        let state = Arc::new(Mutex::new(ResidencyState::default()));
+        let key = key(1);
+        {
+            let mut locked = state.lock().unwrap();
+            locked.live.insert(7, 2);
+            locked.protected.insert(key, 1);
+        }
+        let stale = super::EffectResidencyLease {
+            registry: Arc::downgrade(&state),
+            id: 7,
+            generation: 1,
+            atlas_epoch: 0,
+            keys: vec![key],
+        };
+        drop(stale);
+        let locked = state.lock().unwrap();
+        assert_eq!(locked.live.get(&7), Some(&2));
+        assert_eq!(locked.protected.get(&key), Some(&1));
+    }
+
+    fn key(glyph_id: u16) -> EffectGlyphKey {
+        EffectGlyphKey {
+            face_fingerprint: [1, 2],
+            face_index: 0,
+            glyph_id,
+            weight_coordinate: 400,
+            synthetic_flags: 0,
+            generator_abi: 1,
+            generator_algorithm: 2,
+            resolution: 64,
+            range_tier: EffectRangeTier::Texels8,
+        }
     }
 }

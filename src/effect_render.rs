@@ -1,7 +1,9 @@
-use crate::effect_cache::physical_effect_glyph;
+use crate::effect_cache::{EffectGlyphPlacement, effect_glyph_placement};
 use crate::{
-    EffectAtlas, EffectGroup, EffectPrepareError, EffectStyle, FontSystem, MAX_EFFECT_GLYPHS,
-    RenderError, Resolution, SwashCache, TextArea, Viewport,
+    EffectAtlas, EffectBackend, EffectCacheBudget, EffectCacheSet, EffectFallbackReason,
+    EffectGroup, EffectPrepareError, EffectPrepareOutcome, EffectStyle, EffectWorkBudget,
+    FontSystem, MAX_EFFECT_GLYPHS, MAX_EFFECT_UNION_PIXELS, RenderError, Resolution, SwashCache,
+    TextArea, Viewport,
 };
 use std::{mem, num::NonZeroU64, slice};
 use wgpu::{
@@ -32,13 +34,16 @@ pub(crate) struct EffectGroupToRender {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EffectGlyphToRender {
-    screen_position: [i32; 2],
+    screen_position: [f32; 2],
+    screen_size: [f32; 2],
     atlas_position: [u32; 2],
     size: [u32; 2],
     clip_min: [i32; 2],
     clip_max: [i32; 2],
+    font_size: f32,
+    range_em: f32,
     span_alpha: f32,
-    _pad: u32,
+    range_texels: f32,
 }
 
 #[repr(C)]
@@ -48,24 +53,28 @@ struct EffectParams {
     _pad: [u32; 2],
 }
 
-/// Cumulative preparation/upload instrumentation for one effect renderer.
+/// Cumulative preparation/upload and backend-routing instrumentation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct EffectRendererStats {
-    /// Number of calls to `prepare` or `prepare_group`.
     pub prepare_calls: u64,
-    /// Successful per-frame group/glyph descriptor buffer writes.
     pub descriptor_write_calls: u64,
-    /// Total bytes written to group/glyph descriptor buffers.
     pub descriptor_bytes: u64,
-    /// Groups in the most recently prepared batch.
     pub prepared_groups: u32,
-    /// Glyph descriptors in the most recently prepared batch.
     pub prepared_glyphs: u32,
-    /// Preparation calls that returned a recoverable fallback error.
+    /// Calls that returned a validation/generator error.
     pub failures: u64,
+    /// Calls routed atomically to the vector MTSDF backend.
+    pub mtsdf_ready: u64,
+    /// Calls routed atomically to the whole-group CPU fallback.
+    pub cpu_fallbacks: u64,
+    pub frame_budget_fallbacks: u64,
+    pub unsupported_fallbacks: u64,
+    pub glyph_work_fallbacks: u64,
+    pub output_area_fallbacks: u64,
+    pub small_text_fallbacks: u64,
 }
 
-/// Renders bounded groups of physical-size SDF glyphs as one union quad each.
+/// Renders bounded unions of size-independent vector MTSDF glyphs.
 pub struct EffectRenderer {
     group_buffer: Buffer,
     group_buffer_size: u64,
@@ -83,8 +92,6 @@ pub struct EffectRenderer {
 }
 
 impl EffectRenderer {
-    /// Creates a reusable effect renderer without touching the native text
-    /// renderer or its mask/color pipelines.
     pub fn new(
         atlas: &EffectAtlas,
         device: &Device,
@@ -159,23 +166,24 @@ impl EffectRenderer {
         }
     }
 
-    /// Returns cumulative descriptor preparation instrumentation.
     pub fn stats(&self) -> EffectRendererStats {
         self.stats
     }
 
-    /// Prepares multiple effect unions as one draw batch.
+    /// Prepares multiple effect unions as one all-or-nothing draw batch.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare<'a>(
         &mut self,
         device: &Device,
         queue: &Queue,
-        _encoder: &mut CommandEncoder,
+        encoder: &mut CommandEncoder,
         font_system: &mut FontSystem,
         atlas: &mut EffectAtlas,
         viewport: &Viewport,
         groups: impl IntoIterator<Item = EffectGroup<'a>>,
-        cache: &mut SwashCache,
-    ) -> Result<(), EffectPrepareError> {
+        _cache: &mut SwashCache,
+        work_budget: &mut EffectWorkBudget,
+    ) -> Result<EffectPrepareOutcome, EffectPrepareError> {
         self.stats.prepare_calls = self.stats.prepare_calls.saturating_add(1);
         self.groups_to_render = 0;
 
@@ -190,21 +198,32 @@ impl EffectRenderer {
                     effect,
                     depth,
                 } = group;
-                prepare_one_group(
+                if let Some(reason) = prepare_one_group(
                     device,
                     queue,
+                    encoder,
                     font_system,
                     atlas,
                     viewport,
                     text_areas,
                     effect,
                     depth,
-                    cache,
+                    work_budget,
                     &mut prepared_groups,
                     &mut prepared_glyphs,
-                )?;
+                )? {
+                    return Ok(EffectPrepareOutcome::Fallback(reason));
+                }
             }
-            Ok(())
+            if prepared_groups.is_empty() {
+                Ok(EffectPrepareOutcome::Empty)
+            } else {
+                Ok(EffectPrepareOutcome::Ready {
+                    backend: EffectBackend::Mtsdf,
+                    groups: prepared_groups.len() as u32,
+                    glyphs: prepared_glyphs.len() as u32,
+                })
+            }
         })();
 
         self.finish_prepare(
@@ -217,52 +236,38 @@ impl EffectRenderer {
         )
     }
 
-    /// Convenience wrapper that prepares one union from any number of
-    /// independently positioned text areas.
+    /// Convenience wrapper for one union group.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_group<'a>(
         &mut self,
         device: &Device,
         queue: &Queue,
-        _encoder: &mut CommandEncoder,
+        encoder: &mut CommandEncoder,
         font_system: &mut FontSystem,
         atlas: &mut EffectAtlas,
         viewport: &Viewport,
         text_areas: impl IntoIterator<Item = TextArea<'a>>,
         effect: EffectStyle,
         cache: &mut SwashCache,
-    ) -> Result<(), EffectPrepareError> {
-        self.stats.prepare_calls = self.stats.prepare_calls.saturating_add(1);
-        self.groups_to_render = 0;
-
-        let mut prepared_groups = mem::take(&mut self.groups);
-        prepared_groups.clear();
-        let mut prepared_glyphs = mem::take(&mut self.glyphs);
-        prepared_glyphs.clear();
-        let result = prepare_one_group(
+        work_budget: &mut EffectWorkBudget,
+    ) -> Result<EffectPrepareOutcome, EffectPrepareError> {
+        self.prepare(
             device,
             queue,
+            encoder,
             font_system,
             atlas,
             viewport,
-            text_areas,
-            effect,
-            0.0,
+            [EffectGroup {
+                text_areas: text_areas.into_iter().collect(),
+                effect,
+                depth: 0.0,
+            }],
             cache,
-            &mut prepared_groups,
-            &mut prepared_glyphs,
-        );
-
-        self.finish_prepare(
-            device,
-            queue,
-            viewport,
-            prepared_groups,
-            prepared_glyphs,
-            result,
+            work_budget,
         )
     }
 
-    /// Renders the effect groups most recently provided to `prepare`.
     pub fn render(
         &self,
         atlas: &EffectAtlas,
@@ -275,7 +280,6 @@ impl EffectRenderer {
         if viewport.resolution() != self.prepared_resolution {
             return Err(RenderError::ScreenResolutionChanged);
         }
-
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &atlas.bind_group, &[]);
         pass.set_bind_group(1, &self.data_bind_group, &[]);
@@ -292,17 +296,51 @@ impl EffectRenderer {
         viewport: &Viewport,
         mut prepared_groups: Vec<EffectGroupToRender>,
         mut prepared_glyphs: Vec<EffectGlyphToRender>,
-        result: Result<(), EffectPrepareError>,
-    ) -> Result<(), EffectPrepareError> {
-        if let Err(error) = result {
+        result: Result<EffectPrepareOutcome, EffectPrepareError>,
+    ) -> Result<EffectPrepareOutcome, EffectPrepareError> {
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                prepared_groups.clear();
+                prepared_glyphs.clear();
+                self.groups = prepared_groups;
+                self.glyphs = prepared_glyphs;
+                self.stats.prepared_groups = 0;
+                self.stats.prepared_glyphs = 0;
+                self.stats.failures = self.stats.failures.saturating_add(1);
+                return Err(error);
+            }
+        };
+
+        if let EffectPrepareOutcome::Fallback(reason) = outcome {
             prepared_groups.clear();
             prepared_glyphs.clear();
-            self.groups = prepared_groups;
-            self.glyphs = prepared_glyphs;
-            self.stats.prepared_groups = 0;
-            self.stats.prepared_glyphs = 0;
-            self.stats.failures = self.stats.failures.saturating_add(1);
-            return Err(error);
+            self.stats.cpu_fallbacks = self.stats.cpu_fallbacks.saturating_add(1);
+            match reason {
+                EffectFallbackReason::FrameBudgetExceeded | EffectFallbackReason::Pending => {
+                    self.stats.frame_budget_fallbacks =
+                        self.stats.frame_budget_fallbacks.saturating_add(1);
+                }
+                EffectFallbackReason::UnsupportedGlyph | EffectFallbackReason::Invalid => {
+                    self.stats.unsupported_fallbacks =
+                        self.stats.unsupported_fallbacks.saturating_add(1);
+                }
+                EffectFallbackReason::GlyphWorkLimit => {
+                    self.stats.glyph_work_fallbacks =
+                        self.stats.glyph_work_fallbacks.saturating_add(1);
+                }
+                EffectFallbackReason::OutputAreaLimit => {
+                    self.stats.output_area_fallbacks =
+                        self.stats.output_area_fallbacks.saturating_add(1);
+                }
+                EffectFallbackReason::TextTooSmall => {
+                    self.stats.small_text_fallbacks =
+                        self.stats.small_text_fallbacks.saturating_add(1);
+                }
+                EffectFallbackReason::AtlasFull => {}
+            }
+        } else if matches!(outcome, EffectPrepareOutcome::Ready { .. }) {
+            self.stats.mtsdf_ready = self.stats.mtsdf_ready.saturating_add(1);
         }
 
         self.groups = prepared_groups;
@@ -310,9 +348,8 @@ impl EffectRenderer {
         self.prepared_resolution = viewport.resolution();
         self.stats.prepared_groups = self.groups.len() as u32;
         self.stats.prepared_glyphs = self.glyphs.len() as u32;
-
         if self.groups.is_empty() {
-            return Ok(());
+            return Ok(outcome);
         }
 
         let groups_raw = as_bytes(&self.groups);
@@ -352,41 +389,46 @@ impl EffectRenderer {
             .stats
             .descriptor_bytes
             .saturating_add((groups_raw.len() + glyphs_raw.len()) as u64);
-        Ok(())
+        Ok(outcome)
     }
+}
+
+struct Candidate {
+    placement: EffectGlyphPlacement,
+    clip: PhysicalRect,
+    span_alpha: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_one_group<'a>(
     device: &Device,
     queue: &Queue,
+    encoder: &mut CommandEncoder,
     font_system: &mut FontSystem,
     atlas: &mut EffectAtlas,
     viewport: &Viewport,
     text_areas: impl IntoIterator<Item = TextArea<'a>>,
     effect: EffectStyle,
     depth: f32,
-    cache: &mut SwashCache,
+    work_budget: &mut EffectWorkBudget,
     groups: &mut Vec<EffectGroupToRender>,
     glyphs: &mut Vec<EffectGlyphToRender>,
-) -> Result<(), EffectPrepareError> {
-    let spread = effect.distance_spread()?;
+) -> Result<Option<EffectFallbackReason>, EffectPrepareError> {
+    effect.validate()?;
     let effect = effect.normalized();
     if !depth.is_finite() {
         return Err(EffectPrepareError::InvalidEffect);
     }
     if effect == EffectStyle::default() {
-        return Ok(());
+        return Ok(None);
     }
-    let glyph_start = glyphs.len();
-    let mut group_bounds: Option<PhysicalRect> = None;
+
     let resolution = viewport.resolution();
     let screen_right = i32::try_from(resolution.width).unwrap_or(i32::MAX);
     let screen_bottom = i32::try_from(resolution.height).unwrap_or(i32::MAX);
-
+    let mut candidates = Vec::new();
     for text_area in text_areas {
         if !text_area.scale.is_finite() || text_area.scale <= 0.0 {
-            glyphs.truncate(glyph_start);
             return Err(EffectPrepareError::InvalidScale);
         }
         let clip = PhysicalRect {
@@ -398,87 +440,145 @@ fn prepare_one_group<'a>(
         if clip.is_empty() {
             continue;
         }
-
         for run in text_area.text {
             for glyph in run.glyphs {
-                let (physical_glyph, cache_key) = physical_effect_glyph(
-                    glyph,
-                    (text_area.left, text_area.top),
-                    text_area.scale,
-                    spread,
-                );
-                let Some(details) = atlas.get_or_insert(
-                    device,
-                    queue,
-                    font_system,
-                    cache,
-                    cache_key.cache_key,
-                    cache_key.spread,
-                )?
-                else {
-                    continue;
-                };
-
                 let color = glyph.color_opt.unwrap_or(text_area.default_color);
                 let span_alpha = ((color.0 >> 24) & 0xff) as f32 / 255.0;
                 if span_alpha == 0.0 {
                     continue;
                 }
-                let base_x = physical_glyph.x.saturating_add(details.left);
-                let line_y = (run.line_y * text_area.scale)
-                    .round()
-                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-                let base_y = line_y
-                    .saturating_add(physical_glyph.y)
-                    .saturating_sub(details.top);
-                let base = PhysicalRect {
-                    left: base_x,
-                    top: base_y,
-                    right: base_x.saturating_add(details.image_size[0] as i32),
-                    bottom: base_y.saturating_add(details.image_size[1] as i32),
-                };
-                let visible_effect = effect_bounds(base, effect).intersection(clip);
-                if visible_effect.is_empty() {
-                    continue;
+                let placement = effect_glyph_placement(
+                    glyph,
+                    (text_area.left, text_area.top),
+                    text_area.scale,
+                    run.line_y,
+                    effect,
+                )?;
+                if placement.font_size < f32::from(crate::DEFAULT_MTSDF_MIN_PHYSICAL_FONT_SIZE) {
+                    atlas.observe_fallback(EffectFallbackReason::TextTooSmall);
+                    return Ok(Some(EffectFallbackReason::TextTooSmall));
                 }
-
-                let group_glyphs = glyphs.len() - glyph_start;
-                if group_glyphs == MAX_EFFECT_GLYPHS {
-                    glyphs.truncate(glyph_start);
+                if candidates.len() == MAX_EFFECT_GLYPHS {
                     return Err(EffectPrepareError::TooManyGlyphs {
-                        glyphs: group_glyphs + 1,
+                        glyphs: candidates.len() + 1,
                         max: MAX_EFFECT_GLYPHS,
                     });
                 }
-                let spread_i32 = i32::from(details.spread);
-                glyphs.push(EffectGlyphToRender {
-                    screen_position: [
-                        base_x.saturating_sub(spread_i32),
-                        base_y.saturating_sub(spread_i32),
-                    ],
-                    atlas_position: details.atlas_position,
-                    size: details.padded_size,
-                    clip_min: [clip.left, clip.top],
-                    clip_max: [clip.right, clip.bottom],
+                candidates.push(Candidate {
+                    placement,
+                    clip,
                     span_alpha,
-                    _pad: 0,
-                });
-                group_bounds = Some(match group_bounds {
-                    Some(bounds) => bounds.union(visible_effect),
-                    None => visible_effect,
                 });
             }
         }
     }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let set = EffectCacheSet::from_requests(
+        candidates
+            .iter()
+            .map(|candidate| candidate.placement.request),
+    )?;
+    let progress = atlas.ensure_cached(
+        device,
+        queue,
+        encoder,
+        font_system,
+        &set,
+        EffectCacheBudget {
+            max_misses: MAX_EFFECT_GLYPHS,
+        },
+        work_budget,
+    )?;
+    if let Some(reason) = progress.fallback_reason {
+        return Ok(Some(reason));
+    }
+
+    let glyph_start = glyphs.len();
+    let mut group_bounds: Option<PhysicalRect> = None;
+    for candidate in candidates {
+        let details = match atlas.details(candidate.placement.request) {
+            Ok(Some(details)) => details,
+            Ok(None) => continue,
+            Err(reason) => {
+                glyphs.truncate(glyph_start);
+                atlas.observe_fallback(reason);
+                return Ok(Some(reason));
+            }
+        };
+
+        let font_size = candidate.placement.font_size;
+        let width_em = details.max_x_em - details.min_x_em;
+        let height_em = details.max_y_em - details.min_y_em;
+        if width_em <= 0.0 || height_em <= 0.0 {
+            continue;
+        }
+        let texel_em_x = width_em / details.inner_size[0] as f32;
+        let texel_em_y = height_em / details.inner_size[1] as f32;
+        let inner_left = candidate.placement.pen_x + details.min_x_em * font_size;
+        let inner_top = candidate.placement.baseline_y - details.max_y_em * font_size;
+        let screen_position = [
+            inner_left - details.padding[0] as f32 * texel_em_x * font_size,
+            inner_top - details.padding[1] as f32 * texel_em_y * font_size,
+        ];
+        let screen_size = [
+            details.size[0] as f32 * texel_em_x * font_size,
+            details.size[1] as f32 * texel_em_y * font_size,
+        ];
+        if !screen_position.into_iter().all(f32::is_finite)
+            || !screen_size
+                .into_iter()
+                .all(|value| value.is_finite() && value > 0.0)
+        {
+            glyphs.truncate(glyph_start);
+            return Err(EffectPrepareError::InvalidScale);
+        }
+
+        let base = PhysicalRect {
+            left: float_to_i32(inner_left.floor()),
+            top: float_to_i32(inner_top.floor()),
+            right: float_to_i32((candidate.placement.pen_x + details.max_x_em * font_size).ceil()),
+            bottom: float_to_i32(
+                (candidate.placement.baseline_y - details.min_y_em * font_size).ceil(),
+            ),
+        };
+        let visible_effect = effect_bounds(base, effect).intersection(candidate.clip);
+        if visible_effect.is_empty() {
+            continue;
+        }
+        glyphs.push(EffectGlyphToRender {
+            screen_position,
+            screen_size,
+            atlas_position: details.atlas_position,
+            size: details.size,
+            clip_min: [candidate.clip.left, candidate.clip.top],
+            clip_max: [candidate.clip.right, candidate.clip.bottom],
+            font_size,
+            range_em: details.range_tier.em(),
+            span_alpha: candidate.span_alpha,
+            range_texels: f32::from(details.range_tier.texels()),
+        });
+        group_bounds = Some(match group_bounds {
+            Some(bounds) => bounds.union(visible_effect),
+            None => visible_effect,
+        });
+    }
 
     let Some(bounds) = group_bounds else {
         glyphs.truncate(glyph_start);
-        return Ok(());
+        return Ok(None);
     };
     let width =
         u32::try_from(bounds.right - bounds.left).map_err(|_| EffectPrepareError::GlyphTooLarge)?;
     let height =
         u32::try_from(bounds.bottom - bounds.top).map_err(|_| EffectPrepareError::GlyphTooLarge)?;
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_EFFECT_UNION_PIXELS {
+        glyphs.truncate(glyph_start);
+        atlas.observe_fallback(EffectFallbackReason::OutputAreaLimit);
+        return Ok(Some(EffectFallbackReason::OutputAreaLimit));
+    }
     let outline_color = effect.outline.map_or([0.0; 4], |outline| outline.color);
     let shadow_color = effect.shadow.map_or([0.0; 4], |shadow| shadow.color);
     let outline_width = effect.outline.map_or(0.0, |outline| outline.width);
@@ -495,7 +595,7 @@ fn prepare_one_group<'a>(
         depth,
         _pad: 0,
     });
-    Ok(())
+    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -563,11 +663,11 @@ fn create_pipeline(
     depth_stencil: Option<DepthStencilState>,
 ) -> RenderPipeline {
     let shader = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("cryoglyph effect shader"),
+        label: Some("cryoglyph vector MTSDF effect shader"),
         source: ShaderSource::Wgsl(include_str!("effect_shader.wgsl").into()),
     });
     let pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-        label: Some("cryoglyph effect pipeline layout"),
+        label: Some("cryoglyph vector MTSDF effect pipeline layout"),
         bind_group_layouts: &[Some(&atlas.bind_group_layout), Some(data_layout)],
         immediate_size: 0,
     });
@@ -609,7 +709,7 @@ fn create_pipeline(
         },
     ];
     device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("cryoglyph effect pipeline"),
+        label: Some("cryoglyph vector MTSDF effect pipeline"),
         layout: Some(&pipeline_layout),
         vertex: VertexState {
             module: &shader,
@@ -701,18 +801,18 @@ fn ensure_buffer(
 }
 
 fn as_bytes<T>(values: &[T]) -> &[u8] {
-    // SAFETY: the GPU structs are `repr(C)`, contain only integer/float
-    // scalars, and every padding field is explicitly initialized.
+    // SAFETY: GPU structs are repr(C), scalar-only, and all padding fields are
+    // explicitly initialized.
     unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), mem::size_of_val(values)) }
+}
+
+fn bytes_of<T>(value: &T) -> &[u8] {
+    // SAFETY: EffectParams contains only initialized integer fields.
+    unsafe { slice::from_raw_parts((value as *const T).cast::<u8>(), mem::size_of::<T>()) }
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod gpu_tests;
-
-fn bytes_of<T>(value: &T) -> &[u8] {
-    // SAFETY: `EffectParams` contains only initialized integer fields.
-    unsafe { slice::from_raw_parts((value as *const T).cast::<u8>(), mem::size_of::<T>()) }
-}
 
 #[cfg(test)]
 mod tests {
@@ -720,7 +820,7 @@ mod tests {
 
     #[test]
     fn gpu_struct_layouts_match_wgsl_storage_and_vertex_layouts() {
-        assert_eq!(std::mem::size_of::<EffectGlyphToRender>(), 48);
+        assert_eq!(std::mem::size_of::<EffectGlyphToRender>(), 64);
         assert_eq!(std::mem::size_of::<EffectGroupToRender>(), 80);
     }
 
@@ -739,26 +839,27 @@ mod tests {
     }
 
     #[test]
-    fn heterogeneous_alpha_union_uses_maximum_per_glyph_coverage() {
-        fn smoothstep(edge_0: f32, edge_1: f32, value: f32) -> f32 {
-            let t = ((value - edge_0) / (edge_1 - edge_0)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
+    fn acute_corner_channel_disagreement_uses_true_distance() {
+        fn corrected(rgb: [f32; 3], alpha: f32, range_texels: f32) -> f32 {
+            let median = rgb[0].max(rgb[1].min(rgb[2])).min(rgb[1].max(rgb[2]));
+            let disagreement =
+                rgb.into_iter().fold(f32::MIN, f32::max) - rgb.into_iter().fold(f32::MAX, f32::min);
+            if disagreement > 1.5 / (2.0 * range_texels) {
+                alpha
+            } else {
+                median
+            }
         }
-        fn union_coverage(samples: &[(f32, f32)], edge_0: f32, edge_1: f32) -> f32 {
-            samples
-                .iter()
-                .map(|(distance, alpha)| alpha * (1.0 - smoothstep(edge_0, edge_1, *distance)))
-                .fold(0.0, f32::max)
-        }
+        assert_eq!(corrected([0.1, 0.5, 0.9], 0.45, 8.0), 0.45);
+        assert_eq!(corrected([0.49, 0.5, 0.51], 0.2, 8.0), 0.5);
+    }
 
-        // Selecting only the minimum-distance glyph would produce 0.1. The
-        // farther opaque glyph contributes 0.5 and must win the alpha union.
-        assert_eq!(union_coverage(&[(-1.0, 0.1), (0.0, 1.0)], -0.5, 0.5), 0.5);
-        // With equal alpha, maximum monotonic coverage is equivalent to
-        // choosing the minimum distance.
-        assert_eq!(
-            union_coverage(&[(-0.25, 0.5), (0.25, 0.5)], -0.5, 0.5),
-            0.421875
-        );
+    #[test]
+    fn heterogeneous_alpha_union_uses_maximum_per_glyph_coverage() {
+        let union = [(0.1_f32, 0.1_f32), (0.5, 1.0)]
+            .into_iter()
+            .map(|(coverage, alpha)| coverage * alpha)
+            .fold(0.0, f32::max);
+        assert_eq!(union, 0.5);
     }
 }
