@@ -7,6 +7,13 @@ use std::fmt::{self, Display, Formatter};
 /// per-pixel work bounded. Callers should retain a fallback for larger groups.
 pub const MAX_EFFECT_GLYPHS: usize = 8;
 
+/// Maximum number of shaped glyph candidates examined for one effect prewarm
+/// set, and maximum number of unique physical variants retained by that set.
+///
+/// This bounds both collection work and the amount of atlas residency that one
+/// retained set can protect from eviction.
+pub const MAX_EFFECT_PREWARM_GLYPHS: usize = 192;
+
 /// Maximum distance-field spread, in physical pixels.
 ///
 /// Effects requiring a larger spread return
@@ -162,6 +169,13 @@ pub enum EffectPrepareError {
         /// Supported maximum.
         max: usize,
     },
+    /// One prewarm collection contains too many shaped glyph candidates.
+    TooManyPrewarmGlyphs {
+        /// Number of candidates observed before collection stopped.
+        glyphs: usize,
+        /// Supported maximum.
+        max: usize,
+    },
     /// The derived distance-field spread exceeds the deterministic limit.
     SpreadTooLarge {
         /// Requested spread in physical pixels.
@@ -190,6 +204,10 @@ impl Display for EffectPrepareError {
                     "text-effect group has {glyphs} glyphs; maximum is {max}"
                 )
             }
+            Self::TooManyPrewarmGlyphs { glyphs, max } => write!(
+                formatter,
+                "text-effect prewarm collection has {glyphs} glyph candidates; maximum is {max}"
+            ),
             Self::SpreadTooLarge { requested, max } => write!(
                 formatter,
                 "text-effect spread of {requested} physical pixels exceeds maximum {max}"

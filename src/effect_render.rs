@@ -1,3 +1,4 @@
+use crate::effect_cache::physical_effect_glyph;
 use crate::{
     EffectAtlas, EffectGroup, EffectPrepareError, EffectStyle, FontSystem, MAX_EFFECT_GLYPHS,
     RenderError, Resolution, SwashCache, TextArea, Viewport,
@@ -400,15 +401,19 @@ fn prepare_one_group<'a>(
 
         for run in text_area.text {
             for glyph in run.glyphs {
-                let physical_glyph =
-                    glyph.physical((text_area.left, text_area.top), text_area.scale);
+                let (physical_glyph, cache_key) = physical_effect_glyph(
+                    glyph,
+                    (text_area.left, text_area.top),
+                    text_area.scale,
+                    spread,
+                );
                 let Some(details) = atlas.get_or_insert(
                     device,
                     queue,
                     font_system,
                     cache,
-                    physical_glyph.cache_key,
-                    spread,
+                    cache_key.cache_key,
+                    cache_key.spread,
                 )?
                 else {
                     continue;

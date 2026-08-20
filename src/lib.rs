@@ -7,6 +7,7 @@
 mod cache;
 mod effect;
 mod effect_atlas;
+mod effect_cache;
 mod effect_render;
 mod error;
 mod text_atlas;
@@ -17,9 +18,10 @@ pub use cache::Cache;
 pub use effect::{
     EffectGroup, EffectOutline, EffectPrepareError, EffectShadow, EffectStyle,
     MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_GLYPHS,
-    MAX_EFFECT_NEGATIVE_GLYPHS, MAX_EFFECT_SPREAD,
+    MAX_EFFECT_NEGATIVE_GLYPHS, MAX_EFFECT_PREWARM_GLYPHS, MAX_EFFECT_SPREAD,
 };
 pub use effect_atlas::{EffectAtlas, EffectAtlasStats};
+pub use effect_cache::{EffectCacheBudget, EffectCacheProgress, EffectCacheSet};
 pub use effect_render::{EffectRenderer, EffectRendererStats};
 pub use error::{PrepareError, RenderError};
 pub use text_atlas::{ColorMode, TextAtlas};

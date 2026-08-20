@@ -1,6 +1,8 @@
+use crate::effect_cache::{EffectGlyphKey, ensure_cached_with};
 use crate::{
-    CacheKey, EffectPrepareError, FontSystem, MAX_EFFECT_GLYPH_SDF_PIXELS,
-    MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_NEGATIVE_GLYPHS, SwashCache, SwashContent,
+    CacheKey, EffectCacheBudget, EffectCacheProgress, EffectCacheSet, EffectPrepareError,
+    FontSystem, MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_NEGATIVE_GLYPHS,
+    SwashCache, SwashContent,
 };
 use etagere::{AllocId, Allocation, BucketedAtlasAllocator, size2};
 use lru::LruCache;
@@ -15,12 +17,6 @@ use wgpu::{
 };
 
 type Hasher = BuildHasherDefault<FxHasher>;
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct EffectGlyphKey {
-    cache_key: CacheKey,
-    spread: u16,
-}
 
 #[derive(Clone, Copy, Debug)]
 enum NegativeGlyph {
@@ -161,9 +157,54 @@ impl EffectAtlas {
         }
     }
 
+    /// Ensures that as much of `set` as `budget` permits is resident.
+    ///
+    /// Every already-cached set member is touched before the first miss is
+    /// rasterized. This keeps requested resident entries protected while new
+    /// allocations evict unrelated LRU entries. Empty glyphs are retained in
+    /// the bounded negative cache and count as completed work.
+    ///
+    /// Successful cache work performed before an atlas or glyph error remains
+    /// cached. Calling this method again resumes from the keys that are still
+    /// missing.
+    pub fn ensure_cached(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        font_system: &mut FontSystem,
+        cache: &mut SwashCache,
+        set: &EffectCacheSet,
+        budget: EffectCacheBudget,
+    ) -> Result<EffectCacheProgress, EffectPrepareError> {
+        ensure_cached_with(
+            self,
+            set,
+            budget,
+            |atlas, key| atlas.touch_cached(key),
+            |atlas, key| {
+                atlas
+                    .get_or_insert(device, queue, font_system, cache, key.cache_key, key.spread)
+                    .map(drop)
+            },
+        )
+    }
+
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn texture_for_test(&self) -> &Texture {
         &self.texture
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn with_max_size_for_test(
+        device: &Device,
+        format: TextureFormat,
+        max_size: u32,
+    ) -> Self {
+        let mut atlas = Self::new(device, format);
+        atlas.max_texture_dimension_2d = max_size
+            .clamp(Self::INITIAL_SIZE, atlas.max_texture_dimension_2d)
+            .max(atlas.size);
+        atlas
     }
 
     pub(crate) fn get_or_insert(
@@ -286,6 +327,22 @@ impl EffectAtlas {
             .saturating_add(upload_bytes as u64);
 
         Ok(Some(details))
+    }
+
+    fn touch_cached(&mut self, key: EffectGlyphKey) -> Result<bool, EffectPrepareError> {
+        if self.glyph_cache.get(&key).is_some() {
+            self.glyphs_in_use.insert(key);
+            return Ok(true);
+        }
+        if let Some(negative) = self.negative_cache.get(&key).copied() {
+            return match negative {
+                NegativeGlyph::Empty => Ok(true),
+                NegativeGlyph::InvalidImage => {
+                    Err(self.failure(EffectPrepareError::InvalidGlyphImage))
+                }
+            };
+        }
+        Ok(false)
     }
 
     fn allocate(
