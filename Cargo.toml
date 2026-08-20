@@ -13,7 +13,7 @@ etagere = "0.2"
 cosmic-text = "0.19"
 lru = { version = "0.16", default-features = false }
 rustc-hash = "2"
-klyff_msdf = { git = "https://github.com/jsatka/klyff.git", rev = "697c6b9d24c0c9a09141ccf3cc9e5a3e84c88ec5", features = ["wgpu", "skrifa"] }
+klyff_msdf = { git = "https://github.com/jsatka/klyff.git", rev = "641668c11dbe07bea53a57f42ad87736c6b51120", features = ["wgpu", "skrifa"] }
 
 [dev-dependencies]
 winit = "0.30"
