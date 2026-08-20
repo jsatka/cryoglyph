@@ -701,6 +701,9 @@ fn as_bytes<T>(values: &[T]) -> &[u8] {
     unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), mem::size_of_val(values)) }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod gpu_tests;
+
 fn bytes_of<T>(value: &T) -> &[u8] {
     // SAFETY: `EffectParams` contains only initialized integer fields.
     unsafe { slice::from_raw_parts((value as *const T).cast::<u8>(), mem::size_of::<T>()) }

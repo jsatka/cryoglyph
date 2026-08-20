@@ -161,6 +161,11 @@ impl EffectAtlas {
         }
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn texture_for_test(&self) -> &Texture {
+        &self.texture
+    }
+
     pub(crate) fn get_or_insert(
         &mut self,
         device: &Device,
@@ -388,6 +393,29 @@ impl EffectAtlas {
         self.counters.failures = self.counters.failures.saturating_add(1);
         error
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn glyph_sdf_for_test(
+    content: SwashContent,
+    data: &[u8],
+    image_width: u32,
+    image_height: u32,
+    spread: u16,
+) -> Option<Vec<f32>> {
+    let source_pixels = (image_width as usize).checked_mul(image_height as usize)?;
+    let alpha = extract_alpha(content, data, source_pixels)?;
+    let padding = usize::from(spread);
+    let padded_width = image_width as usize + padding * 2;
+    let padded_height = image_height as usize + padding * 2;
+    let mut padded_alpha = vec![0; padded_width.checked_mul(padded_height)?];
+    for source_y in 0..image_height as usize {
+        let source_start = source_y * image_width as usize;
+        let target_start = (source_y + padding) * padded_width + padding;
+        padded_alpha[target_start..target_start + image_width as usize]
+            .copy_from_slice(&alpha[source_start..source_start + image_width as usize]);
+    }
+    Some(signed_distance(&padded_alpha, padded_width, padded_height))
 }
 
 fn allocation_action(can_grow: bool, can_evict: bool) -> AllocationAction {
