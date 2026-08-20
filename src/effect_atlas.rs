@@ -167,6 +167,20 @@ impl EffectResidencyLease {
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
+
+    /// Returns whether the issuing atlas still recognizes this exact lease.
+    ///
+    /// Font replacement and other atlas-wide identity invalidation advance the
+    /// atlas epoch, making prior handles stale even when the device-level atlas
+    /// object itself is retained.
+    pub fn is_current(&self) -> bool {
+        self.registry.upgrade().is_some_and(|registry| {
+            registry.lock().is_ok_and(|state| {
+                state.atlas_epoch == self.atlas_epoch
+                    && state.live.get(&self.id).copied() == Some(self.generation)
+            })
+        })
+    }
 }
 
 impl Drop for EffectResidencyLease {
@@ -496,13 +510,10 @@ impl EffectAtlas {
 
     /// Returns whether `lease` was issued by this atlas instance.
     pub fn owns_lease(&self, lease: &EffectResidencyLease) -> bool {
-        lease.registry.upgrade().is_some_and(|registry| {
-            Arc::ptr_eq(&registry, &self.residency)
-                && registry.lock().is_ok_and(|state| {
-                    state.atlas_epoch == lease.atlas_epoch
-                        && state.live.get(&lease.id).copied() == Some(lease.generation)
-                })
-        })
+        lease
+            .registry
+            .upgrade()
+            .is_some_and(|registry| Arc::ptr_eq(&registry, &self.residency) && lease.is_current())
     }
 
     pub(crate) fn observe_fallback(&mut self, reason: EffectFallbackReason) {
@@ -653,12 +664,35 @@ impl EffectAtlas {
                 )));
             }
         };
-        let padding = u32::from(request.range_tier.texels()) + SAMPLING_PADDING;
+        // `inner_*` rounds each outline bound up independently. Consequently,
+        // one atlas texel is not necessarily exactly 1/64 em (most visibly for
+        // narrow glyphs such as `:`). Derive padding from the actual axis
+        // texel size so the generated plane always reaches the advertised
+        // canonical distance range. The final two texels are reserved for
+        // bounded bilinear sampling at the allocation edge.
+        let padding_x =
+            match canonical_axis_padding(outline.width_em(), inner_width, request.range_tier) {
+                Ok(padding) => padding,
+                Err(_) => {
+                    return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                        EffectFallbackReason::GlyphWorkLimit,
+                    )));
+                }
+            };
+        let padding_y =
+            match canonical_axis_padding(outline.height_em(), inner_height, request.range_tier) {
+                Ok(padding) => padding,
+                Err(_) => {
+                    return Ok(PlanResult::Negative(NegativeGlyph::Fallback(
+                        EffectFallbackReason::GlyphWorkLimit,
+                    )));
+                }
+            };
         let width = inner_width
-            .checked_add(padding.saturating_mul(2))
+            .checked_add(padding_x.saturating_mul(2))
             .ok_or(EffectPrepareError::GlyphTooLarge)?;
         let height = inner_height
-            .checked_add(padding.saturating_mul(2))
+            .checked_add(padding_y.saturating_mul(2))
             .ok_or(EffectPrepareError::GlyphTooLarge)?;
         let allocation_width = width
             .checked_add(ALLOCATION_GUTTER.saturating_mul(2))
@@ -681,8 +715,8 @@ impl EffectAtlas {
                 min_y: 0,
                 width,
                 height,
-                padding_x: padding,
-                padding_y: padding,
+                padding_x,
+                padding_y,
             },
             encoding,
         ) {
@@ -724,7 +758,8 @@ impl EffectAtlas {
             .allocate(size2(allocation_width as i32, allocation_height as i32));
         let allocation = match immediate_allocation {
             Some(allocation) => {
-                let region = region_for_allocation(allocation, width, height, padding);
+                let region =
+                    region_for_allocation(allocation, width, height, [padding_x, padding_y]);
                 if self.writer.add_glyph(outline, region, encoding).is_err() {
                     self.packer.deallocate(allocation.id);
                     return Err(EffectPrepareError::Generator);
@@ -752,7 +787,8 @@ impl EffectAtlas {
                     .generator
                     .read_glyph(&provider)
                     .map_err(|_| EffectPrepareError::Generator)?;
-                let region = region_for_allocation(allocation, width, height, padding);
+                let region =
+                    region_for_allocation(allocation, width, height, [padding_x, padding_y]);
                 if self.writer.add_glyph(outline, region, encoding).is_err() {
                     self.packer.deallocate(allocation.id);
                     return Err(EffectPrepareError::Generator);
@@ -774,7 +810,7 @@ impl EffectAtlas {
                 atlas_position,
                 size: [width, height],
                 inner_size: [inner_width, inner_height],
-                padding: [padding, padding],
+                padding: [padding_x, padding_y],
                 min_x_em,
                 max_x_em,
                 min_y_em,
@@ -1008,7 +1044,7 @@ fn region_for_allocation(
     allocation: Allocation,
     width: u32,
     height: u32,
-    padding: u32,
+    padding: [u32; 2],
 ) -> GpuAtlasRegion {
     GpuAtlasRegion {
         layer: 0,
@@ -1016,8 +1052,8 @@ fn region_for_allocation(
         min_y: allocation.rectangle.min.y as u32 + ALLOCATION_GUTTER,
         width,
         height,
-        padding_x: padding,
-        padding_y: padding,
+        padding_x: padding[0],
+        padding_y: padding[1],
     }
 }
 
@@ -1036,6 +1072,28 @@ fn canonical_inner_side(size_em: f32) -> Result<u32, EffectPrepareError> {
         return Err(EffectPrepareError::GlyphTooLarge);
     }
     Ok(side as u32)
+}
+
+fn canonical_axis_padding(
+    size_em: f32,
+    inner_side: u32,
+    tier: EffectRangeTier,
+) -> Result<u32, EffectPrepareError> {
+    if !size_em.is_finite() || size_em <= 0.0 || inner_side == 0 {
+        return Err(EffectPrepareError::Generator);
+    }
+
+    let texel_em = size_em / inner_side as f32;
+    let encoded = (tier.em() / texel_em).ceil();
+    if !texel_em.is_finite()
+        || texel_em <= 0.0
+        || !encoded.is_finite()
+        || encoded > (MAX_EFFECT_GLYPH_SDF_SIDE - SAMPLING_PADDING) as f32
+    {
+        return Err(EffectPrepareError::GlyphTooLarge);
+    }
+
+    Ok(encoded as u32 + SAMPLING_PADDING)
 }
 
 fn allocation_action(can_grow: bool, can_evict: bool) -> AllocationAction {
@@ -1119,8 +1177,8 @@ fn create_bind_group(device: &Device, layout: &BindGroupLayout, view: &TextureVi
 mod tests {
     use super::{
         AllocationAction, EffectGlyphKey, EffectGlyphRequest, EffectRangeTier, NegativeGlyph,
-        ResidencyState, allocation_action, checked_entry_pixels, face_fingerprint,
-        has_evictable_key, new_negative_cache,
+        ResidencyState, allocation_action, canonical_axis_padding, canonical_inner_side,
+        checked_entry_pixels, face_fingerprint, has_evictable_key, new_negative_cache,
     };
     use crate::{
         EffectFallbackReason, MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE,
@@ -1204,6 +1262,31 @@ mod tests {
     }
 
     #[test]
+    fn axis_padding_covers_the_canonical_range_after_inner_rounding() {
+        let size_em = 0.1;
+        let inner = canonical_inner_side(size_em).unwrap();
+        assert_eq!(inner, 7);
+
+        let padding = canonical_axis_padding(size_em, inner, EffectRangeTier::Texels8).unwrap();
+        assert_eq!(padding, 11);
+
+        let generated_range_em =
+            (padding - super::SAMPLING_PADDING) as f32 * size_em / inner as f32;
+        assert!(generated_range_em >= EffectRangeTier::Texels8.em());
+    }
+
+    #[test]
+    fn canonical_axis_padding_stays_exact_for_integral_texel_bounds() {
+        let size_em = 0.5;
+        let inner = canonical_inner_side(size_em).unwrap();
+        assert_eq!(inner, 32);
+        assert_eq!(
+            canonical_axis_padding(size_em, inner, EffectRangeTier::Texels8),
+            Ok(10)
+        );
+    }
+
+    #[test]
     fn negative_cache_has_a_hard_lru_bound() {
         let mut cache = new_negative_cache();
         for glyph_id in 0..=MAX_EFFECT_NEGATIVE_GLYPHS {
@@ -1231,10 +1314,28 @@ mod tests {
             atlas_epoch: 0,
             keys: vec![key],
         };
+        assert!(!stale.is_current());
         drop(stale);
         let locked = state.lock().unwrap();
         assert_eq!(locked.live.get(&7), Some(&2));
         assert_eq!(locked.protected.get(&key), Some(&1));
+    }
+
+    #[test]
+    fn atlas_epoch_invalidation_is_observable_from_the_lease() {
+        let state = Arc::new(Mutex::new(ResidencyState::default()));
+        let lease = super::EffectResidencyLease {
+            registry: Arc::downgrade(&state),
+            id: 4,
+            generation: 9,
+            atlas_epoch: 0,
+            keys: Vec::new(),
+        };
+        state.lock().unwrap().live.insert(4, 9);
+        assert!(lease.is_current());
+
+        state.lock().unwrap().atlas_epoch = 1;
+        assert!(!lease.is_current());
     }
 
     fn key(glyph_id: u16) -> EffectGlyphKey {

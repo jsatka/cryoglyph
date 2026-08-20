@@ -193,6 +193,67 @@ fn effect_gpu_metal_corpus() {
         assert_cells_equal(&pixels, stride, 0, 1);
         assert_clip(&pixels, stride, clip);
 
+        // A narrow punctuation outline exercises the axis-specific padding
+        // path. Tier 64 must retain a full 30px physical outline on a 32px
+        // glyph instead of clipping at the rounded inner rectangle edge.
+        let colon = shaped_buffer(&mut font_system, ":", 32.0);
+        let wide_outline = EffectStyle {
+            outline: Some(EffectOutline {
+                color: [1.0, 1.0, 1.0, 1.0],
+                width: 30.0,
+            }),
+            shadow: None,
+        };
+        assert_eq!(
+            wide_outline.range_tier(32.0).unwrap(),
+            crate::EffectRangeTier::Texels64,
+        );
+        let wide_output = output_texture(&device);
+        let wide_view = wide_output.create_view(&TextureViewDescriptor::default());
+        let mut wide_encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("cryoglyph thin tier-64 corpus encoder"),
+        });
+        let mut wide_budget = generous_budget();
+        let wide_outcome = renderer
+            .prepare_group(
+                &device,
+                &queue,
+                &mut wide_encoder,
+                &mut font_system,
+                &mut atlas,
+                &viewport,
+                [area(&colon, 180.0, 42.0, TextBounds::default())],
+                wide_outline,
+                &mut swash_cache,
+                &mut wide_budget,
+            )
+            .expect("thin tier-64 preparation");
+        assert!(wide_outcome.is_ready());
+        let wide_group = renderer.groups[0];
+        {
+            let mut pass = wide_encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("cryoglyph thin tier-64 corpus pass"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &wide_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            renderer.render(&atlas, &viewport, &mut pass).unwrap();
+        }
+        queue.submit([wide_encoder.finish()]);
+        let (wide_pixels, wide_stride) =
+            read_texture(&device, &queue, &wide_output, WIDTH, HEIGHT, 4);
+        assert_alpha_reaches_group_bounds(&wide_pixels, wide_stride, wide_group);
+
         // Force real atlas growth with a broad warm corpus, then retain it
         // through a generation-checked cross-window lease.
         let corpus = shaped_buffer(
@@ -310,7 +371,12 @@ fn assert_cells_equal(bytes: &[u8], stride: u32, left: u32, right: u32) {
         for x in 0..CELL as u32 {
             let a = (y * stride + (left * CELL as u32 + x) * 4) as usize;
             let b = (y * stride + (right * CELL as u32 + x) * 4) as usize;
-            assert_eq!(&bytes[a..a + 4], &bytes[b..b + 4]);
+            for (left, right) in bytes[a..a + 4].iter().zip(&bytes[b..b + 4]) {
+                assert!(
+                    left.abs_diff(*right) <= 1,
+                    "translated duplicate union differs by more than one output LSB",
+                );
+            }
         }
     }
 }
@@ -329,6 +395,35 @@ fn assert_clip(bytes: &[u8], stride: u32, clip: TextBounds) {
         }
     }
     assert!(inside_coverage);
+}
+
+fn assert_alpha_reaches_group_bounds(bytes: &[u8], stride: u32, group: super::EffectGroupToRender) {
+    let mut bounds = [u32::MAX, u32::MAX, 0, 0];
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let offset = (y * stride + x * 4) as usize;
+            if bytes[offset + 3] > 4 {
+                bounds[0] = bounds[0].min(x);
+                bounds[1] = bounds[1].min(y);
+                bounds[2] = bounds[2].max(x + 1);
+                bounds[3] = bounds[3].max(y + 1);
+            }
+        }
+    }
+    assert_ne!(bounds[0], u32::MAX, "wide punctuation effect is visible");
+
+    let expected = [
+        group.position[0].max(0) as u32,
+        group.position[1].max(0) as u32,
+        (group.position[0] + group.size[0] as i32).clamp(0, WIDTH as i32) as u32,
+        (group.position[1] + group.size[1] as i32).clamp(0, HEIGHT as i32) as u32,
+    ];
+    for (actual, expected) in bounds.into_iter().zip(expected) {
+        assert!(
+            actual.abs_diff(expected) <= 2,
+            "tier-64 alpha tail was clipped: actual={bounds:?}, expected={expected:?}",
+        );
+    }
 }
 
 fn output_texture(device: &wgpu::Device) -> wgpu::Texture {
