@@ -5,12 +5,21 @@
 //! [etagere]: https://github.com/nical/etagere
 
 mod cache;
+mod effect;
+mod effect_atlas;
+mod effect_render;
 mod error;
 mod text_atlas;
 mod text_render;
 mod viewport;
 
 pub use cache::Cache;
+pub use effect::{
+    EffectGroup, EffectOutline, EffectPrepareError, EffectShadow, EffectStyle, MAX_EFFECT_GLYPHS,
+    MAX_EFFECT_SPREAD,
+};
+pub use effect_atlas::{EffectAtlas, EffectAtlasStats};
+pub use effect_render::{EffectRenderer, EffectRendererStats};
 pub use error::{PrepareError, RenderError};
 pub use text_atlas::{ColorMode, TextAtlas};
 pub use text_render::TextRenderer;

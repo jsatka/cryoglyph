@@ -1,0 +1,229 @@
+use crate::TextArea;
+use std::fmt::{self, Display, Formatter};
+
+/// Maximum number of rasterized glyphs that one effect group can union.
+///
+/// A deliberately small, deterministic limit keeps the fragment shader's
+/// per-pixel work bounded. Callers should retain a fallback for larger groups.
+pub const MAX_EFFECT_GLYPHS: usize = 8;
+
+/// Maximum distance-field spread, in physical pixels.
+///
+/// Effects requiring a larger spread return
+/// [`EffectPrepareError::SpreadTooLarge`] instead of allocating an
+/// unexpectedly large atlas entry.
+pub const MAX_EFFECT_SPREAD: u16 = 128;
+
+const SDF_SAMPLING_PADDING: f32 = 2.0;
+
+/// An outline rendered from a glyph distance field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectOutline {
+    /// Straight-alpha RGBA in the render target's color space.
+    ///
+    /// An iced integration should pass `iced_graphics::color::pack(color)`
+    /// components here. The effect shader does not perform another sRGB
+    /// conversion.
+    pub color: [f32; 4],
+    /// Outline width in physical output pixels.
+    pub width: f32,
+}
+
+/// A shifted, blurred shadow rendered from a glyph distance field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EffectShadow {
+    /// Straight-alpha RGBA in the render target's color space.
+    pub color: [f32; 4],
+    /// Shadow offset in physical output pixels.
+    pub offset: [f32; 2],
+    /// Shadow blur radius in physical output pixels.
+    pub blur: f32,
+}
+
+/// GPU text effects shared by every text area in an [`EffectGroup`].
+///
+/// All distances are physical output pixels. An iced integration should apply
+/// its composed transformation and viewport scale before constructing this
+/// value.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EffectStyle {
+    /// Optional text outline.
+    pub outline: Option<EffectOutline>,
+    /// Optional text shadow.
+    pub shadow: Option<EffectShadow>,
+}
+
+impl EffectStyle {
+    /// Returns the power-of-two physical-pixel SDF spread bucket used by this
+    /// effect. Call this for deterministic fallback preflight; the sampling
+    /// padding is included in the result.
+    pub fn distance_spread(self) -> Result<u16, EffectPrepareError> {
+        let outline = match self.outline {
+            Some(outline) if outline.width.is_finite() && outline.width >= 0.0 => outline.width,
+            Some(_) => return Err(EffectPrepareError::InvalidEffect),
+            None => 0.0,
+        };
+        let blur = match self.shadow {
+            Some(shadow)
+                if shadow.blur.is_finite()
+                    && shadow.blur >= 0.0
+                    && shadow.offset[0].is_finite()
+                    && shadow.offset[1].is_finite() =>
+            {
+                shadow.blur
+            }
+            Some(_) => return Err(EffectPrepareError::InvalidEffect),
+            None => 0.0,
+        };
+        let requested = outline.max(blur).ceil() + SDF_SAMPLING_PADDING;
+
+        if requested > f32::from(MAX_EFFECT_SPREAD) {
+            return Err(EffectPrepareError::SpreadTooLarge {
+                requested: requested.ceil() as u32,
+                max: MAX_EFFECT_SPREAD,
+            });
+        }
+
+        Ok((requested.max(SDF_SAMPLING_PADDING) as u16).next_power_of_two())
+    }
+}
+
+/// Multiple independently positioned text areas rendered as one effect union.
+///
+/// This supports fixed-slot text where each digit is shaped and anchored by a
+/// separate paragraph. The glyph limit applies across all `text_areas`.
+pub struct EffectGroup<'a> {
+    /// TextArea-compatible physical placement and clipping for each part.
+    pub text_areas: Vec<TextArea<'a>>,
+    /// Effect shared by every part.
+    pub effect: EffectStyle,
+    /// Clip-space depth used by the effect quad.
+    pub depth: f32,
+}
+
+impl<'a> EffectGroup<'a> {
+    /// Creates an empty effect group.
+    pub fn new(effect: EffectStyle) -> Self {
+        Self {
+            text_areas: Vec::new(),
+            effect,
+            depth: 0.0,
+        }
+    }
+
+    /// Adds one independently placed text area.
+    pub fn with_text_area(mut self, text_area: TextArea<'a>) -> Self {
+        self.text_areas.push(text_area);
+        self
+    }
+
+    /// Sets the clip-space depth of the effect quad.
+    pub fn with_depth(mut self, depth: f32) -> Self {
+        self.depth = depth;
+        self
+    }
+}
+
+/// An error that occurred while preparing GPU text effects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EffectPrepareError {
+    /// The device's maximum texture size cannot fit another atlas entry.
+    AtlasFull,
+    /// One union group contains more rasterized glyphs than the shader limit.
+    TooManyGlyphs {
+        /// Number of glyphs observed before preparation stopped.
+        glyphs: usize,
+        /// Supported maximum.
+        max: usize,
+    },
+    /// The derived distance-field spread exceeds the deterministic limit.
+    SpreadTooLarge {
+        /// Requested spread in physical pixels.
+        requested: u32,
+        /// Supported maximum.
+        max: u16,
+    },
+    /// An effect parameter is negative, non-finite, or otherwise invalid.
+    InvalidEffect,
+    /// A text area has a non-positive or non-finite scale.
+    InvalidScale,
+    /// Swash returned an image whose byte length does not match its format.
+    InvalidGlyphImage,
+    /// A padded glyph cannot be represented or packed by this implementation.
+    GlyphTooLarge,
+}
+
+impl Display for EffectPrepareError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AtlasFull => formatter.write_str("text-effect SDF atlas is full"),
+            Self::TooManyGlyphs { glyphs, max } => {
+                write!(
+                    formatter,
+                    "text-effect group has {glyphs} glyphs; maximum is {max}"
+                )
+            }
+            Self::SpreadTooLarge { requested, max } => write!(
+                formatter,
+                "text-effect spread of {requested} physical pixels exceeds maximum {max}"
+            ),
+            Self::InvalidEffect => formatter.write_str("text-effect parameters are invalid"),
+            Self::InvalidScale => formatter.write_str("text-effect text area scale is invalid"),
+            Self::InvalidGlyphImage => formatter.write_str("Swash returned an invalid glyph image"),
+            Self::GlyphTooLarge => formatter.write_str("text-effect glyph is too large"),
+        }
+    }
+}
+
+impl std::error::Error for EffectPrepareError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{EffectPrepareError, EffectShadow, EffectStyle, MAX_EFFECT_SPREAD};
+
+    #[test]
+    fn spread_is_physical_and_has_sampling_padding() {
+        let effect = EffectStyle {
+            outline: None,
+            shadow: Some(EffectShadow {
+                color: [1.0; 4],
+                offset: [20.0, -10.0],
+                blur: 5.1,
+            }),
+        };
+
+        assert_eq!(effect.distance_spread(), Ok(8));
+    }
+
+    #[test]
+    fn excessive_spread_is_a_fallback_error() {
+        let effect = EffectStyle {
+            outline: None,
+            shadow: Some(EffectShadow {
+                color: [1.0; 4],
+                offset: [0.0; 2],
+                blur: f32::from(MAX_EFFECT_SPREAD),
+            }),
+        };
+
+        assert!(matches!(
+            effect.distance_spread(),
+            Err(EffectPrepareError::SpreadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn nearby_effect_widths_share_a_spread_bucket() {
+        let effect = |blur| EffectStyle {
+            outline: None,
+            shadow: Some(EffectShadow {
+                color: [1.0; 4],
+                offset: [0.0; 2],
+                blur,
+            }),
+        };
+
+        assert_eq!(effect(4.1).distance_spread(), Ok(8));
+        assert_eq!(effect(5.9).distance_spread(), Ok(8));
+    }
+}
