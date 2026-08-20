@@ -35,11 +35,6 @@ struct Params {
     _pad: vec2<u32>,
 };
 
-struct DistanceSample {
-    distance: f32,
-    alpha: f32,
-};
-
 @group(0) @binding(0)
 var effect_atlas: texture_2d<f32>;
 
@@ -103,24 +98,24 @@ fn sample_glyph_distance(
     return mix(top, bottom, fraction.y);
 }
 
-fn sample_group(
+fn group_coverage(
     sample_position: vec2<f32>,
     output_position: vec2<f32>,
     glyph_range: vec2<u32>,
-) -> DistanceSample {
-    var result = DistanceSample(FAR_DISTANCE, 0.0);
+    edge_0: f32,
+    edge_1: f32,
+) -> f32 {
+    var coverage = 0.0;
     for (var local_index = 0u; local_index < MAX_EFFECT_GLYPHS; local_index += 1u) {
         if local_index >= glyph_range.y {
             break;
         }
         let glyph = glyphs[glyph_range.x + local_index];
         let distance = sample_glyph_distance(glyph, sample_position, output_position);
-        if distance < result.distance {
-            result.distance = distance;
-            result.alpha = glyph.span_alpha;
-        }
+        let glyph_coverage = glyph.span_alpha * (1.0 - smoothstep(edge_0, edge_1, distance));
+        coverage = max(coverage, glyph_coverage);
     }
-    return result;
+    return coverage;
 }
 
 fn over(under: vec4<f32>, color: vec4<f32>, coverage: f32) -> vec4<f32> {
@@ -134,21 +129,23 @@ fn over(under: vec4<f32>, color: vec4<f32>, coverage: f32) -> vec4<f32> {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let original = sample_group(input.position.xy, input.position.xy, input.glyph_range);
-    let outline_coverage = original.alpha * (1.0 - smoothstep(
+    let outline_coverage = group_coverage(
+        input.position.xy,
+        input.position.xy,
+        input.glyph_range,
         input.options.x - 0.5,
         input.options.x + 0.5,
-        original.distance,
-    ));
+    );
 
     let shadow_position = input.position.xy - input.options.yz;
-    let shadow = sample_group(shadow_position, input.position.xy, input.glyph_range);
     let shadow_feather = max(input.options.w, 0.5);
-    let shadow_coverage = shadow.alpha * (1.0 - smoothstep(
+    let shadow_coverage = group_coverage(
+        shadow_position,
+        input.position.xy,
+        input.glyph_range,
         -shadow_feather,
         shadow_feather,
-        shadow.distance,
-    ));
+    );
 
     var result = over(vec4<f32>(0.0), input.shadow_color, shadow_coverage);
     result = over(result, input.outline_color, outline_coverage);

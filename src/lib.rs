@@ -15,8 +15,9 @@ mod viewport;
 
 pub use cache::Cache;
 pub use effect::{
-    EffectGroup, EffectOutline, EffectPrepareError, EffectShadow, EffectStyle, MAX_EFFECT_GLYPHS,
-    MAX_EFFECT_SPREAD,
+    EffectGroup, EffectOutline, EffectPrepareError, EffectShadow, EffectStyle,
+    MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_GLYPHS,
+    MAX_EFFECT_NEGATIVE_GLYPHS, MAX_EFFECT_SPREAD,
 };
 pub use effect_atlas::{EffectAtlas, EffectAtlasStats};
 pub use effect_render::{EffectRenderer, EffectRendererStats};

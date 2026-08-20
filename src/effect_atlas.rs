@@ -1,8 +1,11 @@
-use crate::{CacheKey, EffectPrepareError, FontSystem, SwashCache, SwashContent};
+use crate::{
+    CacheKey, EffectPrepareError, FontSystem, MAX_EFFECT_GLYPH_SDF_PIXELS,
+    MAX_EFFECT_GLYPH_SDF_SIDE, MAX_EFFECT_NEGATIVE_GLYPHS, SwashCache, SwashContent,
+};
 use etagere::{AllocId, Allocation, BucketedAtlasAllocator, size2};
 use lru::LruCache;
 use rustc_hash::FxHasher;
-use std::{collections::HashSet, hash::BuildHasherDefault, slice};
+use std::{collections::HashSet, hash::BuildHasherDefault, num::NonZeroUsize, slice};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry,
     BindingResource, BindingType, CommandEncoderDescriptor, Device, Extent3d, Origin3d, Queue,
@@ -17,6 +20,19 @@ type Hasher = BuildHasherDefault<FxHasher>;
 struct EffectGlyphKey {
     cache_key: CacheKey,
     spread: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NegativeGlyph {
+    Empty,
+    InvalidImage,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AllocationAction {
+    Grow,
+    Evict,
+    Full,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +54,11 @@ pub(crate) struct EffectGlyphDetails {
 pub struct EffectAtlasStats {
     /// Number of SDF glyph variants currently cached.
     pub cached_glyphs: usize,
+    /// Number of entries in the bounded negative cache, including invalid
+    /// Swash images.
+    pub negative_glyphs: usize,
+    /// Invalid Swash images within `negative_glyphs`.
+    pub invalid_glyphs: usize,
     /// Number of glyph-local SDFs built on the CPU.
     pub sdf_builds: u64,
     /// Number of glyph texture upload calls.
@@ -65,6 +86,7 @@ pub struct EffectAtlas {
     size: u32,
     max_texture_dimension_2d: u32,
     glyph_cache: LruCache<EffectGlyphKey, EffectGlyphDetails, Hasher>,
+    negative_cache: LruCache<EffectGlyphKey, NegativeGlyph, Hasher>,
     glyphs_in_use: HashSet<EffectGlyphKey, Hasher>,
     pub(crate) format: TextureFormat,
     counters: EffectAtlasStats,
@@ -107,6 +129,7 @@ impl EffectAtlas {
             size,
             max_texture_dimension_2d,
             glyph_cache: LruCache::unbounded_with_hasher(Hasher::default()),
+            negative_cache: new_negative_cache(),
             glyphs_in_use: HashSet::with_hasher(Hasher::default()),
             format,
             counters: EffectAtlasStats {
@@ -124,8 +147,15 @@ impl EffectAtlas {
 
     /// Returns cumulative cache/build/upload instrumentation.
     pub fn stats(&self) -> EffectAtlasStats {
+        let invalid_glyphs = self
+            .negative_cache
+            .iter()
+            .filter(|(_, glyph)| matches!(glyph, NegativeGlyph::InvalidImage))
+            .count();
         EffectAtlasStats {
             cached_glyphs: self.glyph_cache.len(),
+            negative_glyphs: self.negative_cache.len(),
+            invalid_glyphs,
             atlas_size: self.size,
             ..self.counters
         }
@@ -146,25 +176,29 @@ impl EffectAtlas {
             self.glyphs_in_use.insert(key);
             return Ok(Some(details));
         }
+        if let Some(negative) = self.negative_cache.get(&key).copied() {
+            return match negative {
+                NegativeGlyph::Empty => Ok(None),
+                NegativeGlyph::InvalidImage => {
+                    Err(self.failure(EffectPrepareError::InvalidGlyphImage))
+                }
+            };
+        }
 
         let Some(image) = swash_cache.get_image_uncached(font_system, cache_key) else {
+            self.insert_negative(key, NegativeGlyph::Empty);
             return Ok(None);
         };
         let image_width = image.placement.width;
         let image_height = image.placement.height;
         if image_width == 0 || image_height == 0 {
+            self.insert_negative(key, NegativeGlyph::Empty);
             return Ok(None);
         }
 
         let source_pixels = (image_width as usize)
             .checked_mul(image_height as usize)
             .ok_or_else(|| self.failure(EffectPrepareError::GlyphTooLarge))?;
-        let alpha = extract_alpha(image.content, &image.data, source_pixels)
-            .ok_or_else(|| self.failure(EffectPrepareError::InvalidGlyphImage))?;
-        if alpha.iter().all(|alpha| *alpha == 0) {
-            return Ok(None);
-        }
-
         let padding = u32::from(spread);
         let padded_width = image_width
             .checked_add(padding.saturating_mul(2))
@@ -172,12 +206,19 @@ impl EffectAtlas {
         let padded_height = image_height
             .checked_add(padding.saturating_mul(2))
             .ok_or_else(|| self.failure(EffectPrepareError::GlyphTooLarge))?;
-        let padded_pixels = (padded_width as usize)
-            .checked_mul(padded_height as usize)
-            .ok_or_else(|| self.failure(EffectPrepareError::GlyphTooLarge))?;
-
-        if padded_width > i32::MAX as u32 || padded_height > i32::MAX as u32 {
+        let Some(padded_pixels) =
+            checked_entry_pixels(padded_width, padded_height, self.max_texture_dimension_2d)
+        else {
             return Err(self.failure(EffectPrepareError::GlyphTooLarge));
+        };
+
+        let Some(alpha) = extract_alpha(image.content, &image.data, source_pixels) else {
+            self.insert_negative(key, NegativeGlyph::InvalidImage);
+            return Err(self.failure(EffectPrepareError::InvalidGlyphImage));
+        };
+        if alpha.iter().all(|alpha| *alpha == 0) {
+            self.insert_negative(key, NegativeGlyph::Empty);
+            return Ok(None);
         }
 
         let mut padded_alpha = vec![0; padded_pixels];
@@ -254,27 +295,45 @@ impl EffectAtlas {
                 return Ok(allocation);
             }
 
-            if self.evict_one() {
-                continue;
-            }
-
-            if !self.grow(device, queue) {
-                return Err(self.failure(EffectPrepareError::AtlasFull));
+            match allocation_action(
+                self.size < self.max_texture_dimension_2d,
+                self.has_evictable_entry(),
+            ) {
+                AllocationAction::Grow => {
+                    if !self.grow(device, queue) {
+                        return Err(self.failure(EffectPrepareError::AtlasFull));
+                    }
+                }
+                AllocationAction::Evict => {
+                    debug_assert!(self.evict_one());
+                }
+                AllocationAction::Full => {
+                    return Err(self.failure(EffectPrepareError::AtlasFull));
+                }
             }
         }
     }
 
+    fn has_evictable_entry(&self) -> bool {
+        self.glyph_cache
+            .peek_lru()
+            .is_some_and(|(key, _)| !self.glyphs_in_use.contains(key))
+    }
+
     fn evict_one(&mut self) -> bool {
-        let Some((&key, details)) = self.glyph_cache.peek_lru() else {
+        let Some((&key, _)) = self.glyph_cache.peek_lru() else {
             return false;
         };
         if self.glyphs_in_use.contains(&key) {
             return false;
         }
-        let allocation_id = details.allocation_id;
-        self.glyph_cache.pop_lru();
-        self.packer.deallocate(allocation_id);
+        let (_, details) = self.glyph_cache.pop_lru().expect("peeked LRU entry");
+        self.packer.deallocate(details.allocation_id);
         true
+    }
+
+    fn insert_negative(&mut self, key: EffectGlyphKey, glyph: NegativeGlyph) {
+        self.negative_cache.put(key, glyph);
     }
 
     fn grow(&mut self, device: &Device, queue: &Queue) -> bool {
@@ -329,6 +388,32 @@ impl EffectAtlas {
         self.counters.failures = self.counters.failures.saturating_add(1);
         error
     }
+}
+
+fn allocation_action(can_grow: bool, can_evict: bool) -> AllocationAction {
+    if can_grow {
+        AllocationAction::Grow
+    } else if can_evict {
+        AllocationAction::Evict
+    } else {
+        AllocationAction::Full
+    }
+}
+
+fn new_negative_cache() -> LruCache<EffectGlyphKey, NegativeGlyph, Hasher> {
+    LruCache::with_hasher(
+        NonZeroUsize::new(MAX_EFFECT_NEGATIVE_GLYPHS).expect("positive negative-cache bound"),
+        Hasher::default(),
+    )
+}
+
+fn checked_entry_pixels(width: u32, height: u32, adapter_max_side: u32) -> Option<usize> {
+    let max_side = MAX_EFFECT_GLYPH_SDF_SIDE.min(adapter_max_side);
+    if width > max_side || height > max_side {
+        return None;
+    }
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    (pixels <= MAX_EFFECT_GLYPH_SDF_PIXELS as usize).then_some(pixels)
 }
 
 fn create_texture(device: &Device, size: u32) -> Texture {
@@ -548,8 +633,14 @@ fn f32_as_bytes(values: &[f32]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::{EffectGlyphKey, extract_alpha, signed_distance};
-    use crate::{CacheKey, SwashContent, Weight, cosmic_text::CacheKeyFlags, fontdb};
+    use super::{
+        AllocationAction, EffectGlyphKey, NegativeGlyph, allocation_action, checked_entry_pixels,
+        extract_alpha, new_negative_cache, signed_distance,
+    };
+    use crate::{
+        CacheKey, MAX_EFFECT_GLYPH_SDF_PIXELS, MAX_EFFECT_GLYPH_SDF_SIDE,
+        MAX_EFFECT_NEGATIVE_GLYPHS, SwashContent, Weight, cosmic_text::CacheKeyFlags, fontdb,
+    };
 
     #[test]
     fn extracts_each_swash_silhouette_format() {
@@ -618,5 +709,58 @@ mod tests {
 
         assert_eq!(narrow, same_bucket);
         assert_ne!(narrow, wider_bucket);
+    }
+
+    #[test]
+    fn allocation_policy_grows_before_evicting() {
+        assert_eq!(allocation_action(true, true), AllocationAction::Grow);
+        assert_eq!(allocation_action(true, false), AllocationAction::Grow);
+        assert_eq!(allocation_action(false, true), AllocationAction::Evict);
+        assert_eq!(allocation_action(false, false), AllocationAction::Full);
+    }
+
+    #[test]
+    fn entry_work_cap_includes_the_adapter_limit() {
+        assert_eq!(
+            checked_entry_pixels(
+                MAX_EFFECT_GLYPH_SDF_SIDE,
+                MAX_EFFECT_GLYPH_SDF_SIDE,
+                MAX_EFFECT_GLYPH_SDF_SIDE,
+            ),
+            Some(MAX_EFFECT_GLYPH_SDF_PIXELS as usize)
+        );
+        assert_eq!(
+            checked_entry_pixels(
+                MAX_EFFECT_GLYPH_SDF_SIDE + 1,
+                1,
+                MAX_EFFECT_GLYPH_SDF_SIDE + 1,
+            ),
+            None
+        );
+        assert_eq!(checked_entry_pixels(1024, 1024, 512), None);
+    }
+
+    #[test]
+    fn negative_cache_has_a_hard_lru_bound() {
+        let mut cache = new_negative_cache();
+        for glyph_id in 0..=MAX_EFFECT_NEGATIVE_GLYPHS {
+            let (cache_key, _, _) = CacheKey::new(
+                fontdb::ID::dummy(),
+                glyph_id as u16,
+                12.0,
+                (0.0, 0.0),
+                Weight::NORMAL,
+                CacheKeyFlags::empty(),
+            );
+            cache.put(
+                EffectGlyphKey {
+                    cache_key,
+                    spread: 2,
+                },
+                NegativeGlyph::Empty,
+            );
+        }
+
+        assert_eq!(cache.len(), MAX_EFFECT_NEGATIVE_GLYPHS);
     }
 }

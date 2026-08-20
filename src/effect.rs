@@ -14,6 +14,17 @@ pub const MAX_EFFECT_GLYPHS: usize = 8;
 /// unexpectedly large atlas entry.
 pub const MAX_EFFECT_SPREAD: u16 = 128;
 
+/// Maximum side of one padded glyph SDF atlas entry.
+pub const MAX_EFFECT_GLYPH_SDF_SIDE: u32 = 2048;
+
+/// Maximum texel count of one padded glyph SDF atlas entry.
+///
+/// This bounds the CPU alpha/EDT scratch work before any buffers are allocated.
+pub const MAX_EFFECT_GLYPH_SDF_PIXELS: u32 = 4_194_304;
+
+/// Maximum cached missing, empty, transparent, or invalid glyph variants.
+pub const MAX_EFFECT_NEGATIVE_GLYPHS: usize = 1024;
+
 const SDF_SAMPLING_PADDING: f32 = 2.0;
 
 /// An outline rendered from a glyph distance field.
@@ -59,30 +70,28 @@ impl EffectStyle {
     /// padding is included in the result.
     pub fn distance_spread(self) -> Result<u16, EffectPrepareError> {
         let valid_color = |color: [f32; 4]| color.into_iter().all(f32::is_finite);
-        let outline = match self.outline {
+        match self.outline {
             Some(outline)
                 if outline.width.is_finite()
                     && outline.width >= 0.0
-                    && valid_color(outline.color) =>
-            {
-                outline.width
-            }
+                    && valid_color(outline.color) => {}
             Some(_) => return Err(EffectPrepareError::InvalidEffect),
-            None => 0.0,
-        };
-        let blur = match self.shadow {
+            None => {}
+        }
+        match self.shadow {
             Some(shadow)
                 if shadow.blur.is_finite()
                     && shadow.blur >= 0.0
                     && shadow.offset[0].is_finite()
                     && shadow.offset[1].is_finite()
-                    && valid_color(shadow.color) =>
-            {
-                shadow.blur
-            }
+                    && valid_color(shadow.color) => {}
             Some(_) => return Err(EffectPrepareError::InvalidEffect),
-            None => 0.0,
-        };
+            None => {}
+        }
+
+        let normalized = self.normalized();
+        let outline = normalized.outline.map_or(0.0, |outline| outline.width);
+        let blur = normalized.shadow.map_or(0.0, |shadow| shadow.blur);
         let requested = outline.max(blur).ceil() + SDF_SAMPLING_PADDING;
 
         if requested > f32::from(MAX_EFFECT_SPREAD) {
@@ -93,6 +102,15 @@ impl EffectStyle {
         }
 
         Ok((requested.max(SDF_SAMPLING_PADDING) as u16).next_power_of_two())
+    }
+
+    pub(crate) fn normalized(self) -> Self {
+        Self {
+            outline: self
+                .outline
+                .filter(|outline| outline.width > 0.0 && outline.color[3] > 0.0),
+            shadow: self.shadow.filter(|shadow| shadow.color[3] > 0.0),
+        }
     }
 }
 
@@ -157,7 +175,8 @@ pub enum EffectPrepareError {
     InvalidScale,
     /// Swash returned an image whose byte length does not match its format.
     InvalidGlyphImage,
-    /// A padded glyph cannot be represented or packed by this implementation.
+    /// A padded glyph exceeds the public SDF work caps, the adapter's texture
+    /// limit, or another representation/packing bound.
     GlyphTooLarge,
 }
 
@@ -250,5 +269,23 @@ mod tests {
             effect.distance_spread(),
             Err(EffectPrepareError::InvalidEffect)
         );
+    }
+
+    #[test]
+    fn non_contributing_effects_do_not_inflate_spread() {
+        let effect = EffectStyle {
+            outline: Some(super::EffectOutline {
+                color: [1.0; 4],
+                width: 0.0,
+            }),
+            shadow: Some(EffectShadow {
+                color: [1.0, 1.0, 1.0, 0.0],
+                offset: [1000.0, -1000.0],
+                blur: 1000.0,
+            }),
+        };
+
+        assert_eq!(effect.distance_spread(), Ok(2));
+        assert_eq!(effect.normalized(), EffectStyle::default());
     }
 }

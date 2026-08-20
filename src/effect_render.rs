@@ -370,12 +370,11 @@ fn prepare_one_group<'a>(
     glyphs: &mut Vec<EffectGlyphToRender>,
 ) -> Result<(), EffectPrepareError> {
     let spread = effect.distance_spread()?;
+    let effect = effect.normalized();
     if !depth.is_finite() {
         return Err(EffectPrepareError::InvalidEffect);
     }
-    let outline_visible = effect.outline.is_some_and(|outline| outline.color[3] > 0.0);
-    let shadow_visible = effect.shadow.is_some_and(|shadow| shadow.color[3] > 0.0);
-    if !outline_visible && !shadow_visible {
+    if effect == EffectStyle::default() {
         return Ok(());
     }
     let glyph_start = glyphs.len();
@@ -729,5 +728,29 @@ mod tests {
         validator
             .validate(&module)
             .expect("cryoglyph effect WGSL should validate");
+    }
+
+    #[test]
+    fn heterogeneous_alpha_union_uses_maximum_per_glyph_coverage() {
+        fn smoothstep(edge_0: f32, edge_1: f32, value: f32) -> f32 {
+            let t = ((value - edge_0) / (edge_1 - edge_0)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        }
+        fn union_coverage(samples: &[(f32, f32)], edge_0: f32, edge_1: f32) -> f32 {
+            samples
+                .iter()
+                .map(|(distance, alpha)| alpha * (1.0 - smoothstep(edge_0, edge_1, *distance)))
+                .fold(0.0, f32::max)
+        }
+
+        // Selecting only the minimum-distance glyph would produce 0.1. The
+        // farther opaque glyph contributes 0.5 and must win the alpha union.
+        assert_eq!(union_coverage(&[(-1.0, 0.1), (0.0, 1.0)], -0.5, 0.5), 0.5);
+        // With equal alpha, maximum monotonic coverage is equivalent to
+        // choosing the minimum distance.
+        assert_eq!(
+            union_coverage(&[(-0.25, 0.5), (0.25, 0.5)], -0.5, 0.5),
+            0.421875
+        );
     }
 }
