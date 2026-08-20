@@ -168,7 +168,7 @@ impl EffectRenderer {
         &mut self,
         device: &Device,
         queue: &Queue,
-        encoder: &mut CommandEncoder,
+        _encoder: &mut CommandEncoder,
         font_system: &mut FontSystem,
         atlas: &mut EffectAtlas,
         viewport: &Viewport,
@@ -178,18 +178,26 @@ impl EffectRenderer {
         self.stats.prepare_calls = self.stats.prepare_calls.saturating_add(1);
         self.groups_to_render = 0;
 
-        let mut prepared_groups = Vec::new();
-        let mut prepared_glyphs = Vec::new();
+        let mut prepared_groups = mem::take(&mut self.groups);
+        prepared_groups.clear();
+        let mut prepared_glyphs = mem::take(&mut self.glyphs);
+        prepared_glyphs.clear();
         let result = (|| {
             for group in groups {
+                let EffectGroup {
+                    text_areas,
+                    effect,
+                    depth,
+                } = group;
                 prepare_one_group(
                     device,
                     queue,
-                    encoder,
                     font_system,
                     atlas,
                     viewport,
-                    group,
+                    text_areas,
+                    effect,
+                    depth,
                     cache,
                     &mut prepared_groups,
                     &mut prepared_glyphs,
@@ -198,65 +206,14 @@ impl EffectRenderer {
             Ok(())
         })();
 
-        if let Err(error) = result {
-            self.groups.clear();
-            self.glyphs.clear();
-            self.stats.prepared_groups = 0;
-            self.stats.prepared_glyphs = 0;
-            self.stats.failures = self.stats.failures.saturating_add(1);
-            return Err(error);
-        }
-
-        self.groups = prepared_groups;
-        self.glyphs = prepared_glyphs;
-        self.prepared_resolution = viewport.resolution();
-        self.stats.prepared_groups = self.groups.len() as u32;
-        self.stats.prepared_glyphs = self.glyphs.len() as u32;
-
-        if self.groups.is_empty() {
-            return Ok(());
-        }
-
-        let groups_raw = as_bytes(&self.groups);
-        let glyphs_raw = as_bytes(&self.glyphs);
-        let group_resized = ensure_buffer(
+        self.finish_prepare(
             device,
-            &mut self.group_buffer,
-            &mut self.group_buffer_size,
-            groups_raw.len() as u64,
-            "cryoglyph effect groups",
-        );
-        let glyph_resized = ensure_buffer(
-            device,
-            &mut self.glyph_buffer,
-            &mut self.glyph_buffer_size,
-            glyphs_raw.len() as u64,
-            "cryoglyph effect glyphs",
-        );
-        if glyph_resized {
-            self.data_bind_group = create_data_bind_group(
-                device,
-                &self.data_bind_group_layout,
-                &self.glyph_buffer,
-                &self.params_buffer,
-            );
-        }
-        let _ = group_resized;
-
-        queue.write_buffer(&self.group_buffer, 0, groups_raw);
-        queue.write_buffer(&self.glyph_buffer, 0, glyphs_raw);
-        let params = EffectParams {
-            screen_resolution: self.prepared_resolution,
-            _pad: [0; 2],
-        };
-        queue.write_buffer(&self.params_buffer, 0, bytes_of(&params));
-        self.groups_to_render = self.groups.len() as u32;
-        self.stats.descriptor_write_calls = self.stats.descriptor_write_calls.saturating_add(2);
-        self.stats.descriptor_bytes = self
-            .stats
-            .descriptor_bytes
-            .saturating_add((groups_raw.len() + glyphs_raw.len()) as u64);
-        Ok(())
+            queue,
+            viewport,
+            prepared_groups,
+            prepared_glyphs,
+            result,
+        )
     }
 
     /// Convenience wrapper that prepares one union from any number of
@@ -265,7 +222,7 @@ impl EffectRenderer {
         &mut self,
         device: &Device,
         queue: &Queue,
-        encoder: &mut CommandEncoder,
+        _encoder: &mut CommandEncoder,
         font_system: &mut FontSystem,
         atlas: &mut EffectAtlas,
         viewport: &Viewport,
@@ -273,17 +230,34 @@ impl EffectRenderer {
         effect: EffectStyle,
         cache: &mut SwashCache,
     ) -> Result<(), EffectPrepareError> {
-        let mut group = EffectGroup::new(effect);
-        group.text_areas.extend(text_areas);
-        self.prepare(
+        self.stats.prepare_calls = self.stats.prepare_calls.saturating_add(1);
+        self.groups_to_render = 0;
+
+        let mut prepared_groups = mem::take(&mut self.groups);
+        prepared_groups.clear();
+        let mut prepared_glyphs = mem::take(&mut self.glyphs);
+        prepared_glyphs.clear();
+        let result = prepare_one_group(
             device,
             queue,
-            encoder,
             font_system,
             atlas,
             viewport,
-            [group],
+            text_areas,
+            effect,
+            0.0,
             cache,
+            &mut prepared_groups,
+            &mut prepared_glyphs,
+        );
+
+        self.finish_prepare(
+            device,
+            queue,
+            viewport,
+            prepared_groups,
+            prepared_glyphs,
+            result,
         )
     }
 
@@ -308,24 +282,101 @@ impl EffectRenderer {
         pass.draw(0..4, 0..self.groups_to_render);
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_prepare(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        viewport: &Viewport,
+        mut prepared_groups: Vec<EffectGroupToRender>,
+        mut prepared_glyphs: Vec<EffectGlyphToRender>,
+        result: Result<(), EffectPrepareError>,
+    ) -> Result<(), EffectPrepareError> {
+        if let Err(error) = result {
+            prepared_groups.clear();
+            prepared_glyphs.clear();
+            self.groups = prepared_groups;
+            self.glyphs = prepared_glyphs;
+            self.stats.prepared_groups = 0;
+            self.stats.prepared_glyphs = 0;
+            self.stats.failures = self.stats.failures.saturating_add(1);
+            return Err(error);
+        }
+
+        self.groups = prepared_groups;
+        self.glyphs = prepared_glyphs;
+        self.prepared_resolution = viewport.resolution();
+        self.stats.prepared_groups = self.groups.len() as u32;
+        self.stats.prepared_glyphs = self.glyphs.len() as u32;
+
+        if self.groups.is_empty() {
+            return Ok(());
+        }
+
+        let groups_raw = as_bytes(&self.groups);
+        let glyphs_raw = as_bytes(&self.glyphs);
+        ensure_buffer(
+            device,
+            &mut self.group_buffer,
+            &mut self.group_buffer_size,
+            groups_raw.len() as u64,
+            "cryoglyph effect groups",
+        );
+        let glyph_resized = ensure_buffer(
+            device,
+            &mut self.glyph_buffer,
+            &mut self.glyph_buffer_size,
+            glyphs_raw.len() as u64,
+            "cryoglyph effect glyphs",
+        );
+        if glyph_resized {
+            self.data_bind_group = create_data_bind_group(
+                device,
+                &self.data_bind_group_layout,
+                &self.glyph_buffer,
+                &self.params_buffer,
+            );
+        }
+        queue.write_buffer(&self.group_buffer, 0, groups_raw);
+        queue.write_buffer(&self.glyph_buffer, 0, glyphs_raw);
+        let params = EffectParams {
+            screen_resolution: self.prepared_resolution,
+            _pad: [0; 2],
+        };
+        queue.write_buffer(&self.params_buffer, 0, bytes_of(&params));
+        self.groups_to_render = self.groups.len() as u32;
+        self.stats.descriptor_write_calls = self.stats.descriptor_write_calls.saturating_add(2);
+        self.stats.descriptor_bytes = self
+            .stats
+            .descriptor_bytes
+            .saturating_add((groups_raw.len() + glyphs_raw.len()) as u64);
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_one_group<'a>(
     device: &Device,
     queue: &Queue,
-    encoder: &mut CommandEncoder,
     font_system: &mut FontSystem,
     atlas: &mut EffectAtlas,
     viewport: &Viewport,
-    group: EffectGroup<'a>,
+    text_areas: impl IntoIterator<Item = TextArea<'a>>,
+    effect: EffectStyle,
+    depth: f32,
     cache: &mut SwashCache,
     groups: &mut Vec<EffectGroupToRender>,
     glyphs: &mut Vec<EffectGlyphToRender>,
 ) -> Result<(), EffectPrepareError> {
-    let spread = group.effect.distance_spread()?;
-    if !group.depth.is_finite() {
+    let spread = effect.distance_spread()?;
+    if !depth.is_finite() {
         return Err(EffectPrepareError::InvalidEffect);
+    }
+    let outline_visible = effect.outline.is_some_and(|outline| outline.color[3] > 0.0);
+    let shadow_visible = effect.shadow.is_some_and(|shadow| shadow.color[3] > 0.0);
+    if !outline_visible && !shadow_visible {
+        return Ok(());
     }
     let glyph_start = glyphs.len();
     let mut group_bounds: Option<PhysicalRect> = None;
@@ -333,7 +384,7 @@ fn prepare_one_group<'a>(
     let screen_right = i32::try_from(resolution.width).unwrap_or(i32::MAX);
     let screen_bottom = i32::try_from(resolution.height).unwrap_or(i32::MAX);
 
-    for text_area in group.text_areas {
+    for text_area in text_areas {
         if !text_area.scale.is_finite() || text_area.scale <= 0.0 {
             glyphs.truncate(glyph_start);
             return Err(EffectPrepareError::InvalidScale);
@@ -355,7 +406,6 @@ fn prepare_one_group<'a>(
                 let Some(details) = atlas.get_or_insert(
                     device,
                     queue,
-                    encoder,
                     font_system,
                     cache,
                     physical_glyph.cache_key,
@@ -383,7 +433,7 @@ fn prepare_one_group<'a>(
                     right: base_x.saturating_add(details.image_size[0] as i32),
                     bottom: base_y.saturating_add(details.image_size[1] as i32),
                 };
-                let visible_effect = effect_bounds(base, group.effect).intersection(clip);
+                let visible_effect = effect_bounds(base, effect).intersection(clip);
                 if visible_effect.is_empty() {
                     continue;
                 }
@@ -425,13 +475,10 @@ fn prepare_one_group<'a>(
         u32::try_from(bounds.right - bounds.left).map_err(|_| EffectPrepareError::GlyphTooLarge)?;
     let height =
         u32::try_from(bounds.bottom - bounds.top).map_err(|_| EffectPrepareError::GlyphTooLarge)?;
-    let outline_color = group
-        .effect
-        .outline
-        .map_or([0.0; 4], |outline| outline.color);
-    let shadow_color = group.effect.shadow.map_or([0.0; 4], |shadow| shadow.color);
-    let outline_width = group.effect.outline.map_or(0.0, |outline| outline.width);
-    let (shadow_x, shadow_y, shadow_blur) = group.effect.shadow.map_or((0.0, 0.0, 0.0), |shadow| {
+    let outline_color = effect.outline.map_or([0.0; 4], |outline| outline.color);
+    let shadow_color = effect.shadow.map_or([0.0; 4], |shadow| shadow.color);
+    let outline_width = effect.outline.map_or(0.0, |outline| outline.width);
+    let (shadow_x, shadow_y, shadow_blur) = effect.shadow.map_or((0.0, 0.0, 0.0), |shadow| {
         (shadow.offset[0], shadow.offset[1], shadow.blur)
     });
     groups.push(EffectGroupToRender {
@@ -441,7 +488,7 @@ fn prepare_one_group<'a>(
         outline_color,
         shadow_color,
         options: [outline_width, shadow_x, shadow_y, shadow_blur],
-        depth: group.depth,
+        depth,
         _pad: 0,
     });
     Ok(())

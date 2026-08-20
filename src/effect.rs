@@ -58,8 +58,15 @@ impl EffectStyle {
     /// effect. Call this for deterministic fallback preflight; the sampling
     /// padding is included in the result.
     pub fn distance_spread(self) -> Result<u16, EffectPrepareError> {
+        let valid_color = |color: [f32; 4]| color.into_iter().all(f32::is_finite);
         let outline = match self.outline {
-            Some(outline) if outline.width.is_finite() && outline.width >= 0.0 => outline.width,
+            Some(outline)
+                if outline.width.is_finite()
+                    && outline.width >= 0.0
+                    && valid_color(outline.color) =>
+            {
+                outline.width
+            }
             Some(_) => return Err(EffectPrepareError::InvalidEffect),
             None => 0.0,
         };
@@ -68,7 +75,8 @@ impl EffectStyle {
                 if shadow.blur.is_finite()
                     && shadow.blur >= 0.0
                     && shadow.offset[0].is_finite()
-                    && shadow.offset[1].is_finite() =>
+                    && shadow.offset[1].is_finite()
+                    && valid_color(shadow.color) =>
             {
                 shadow.blur
             }
@@ -225,5 +233,22 @@ mod tests {
 
         assert_eq!(effect(4.1).distance_spread(), Ok(8));
         assert_eq!(effect(5.9).distance_spread(), Ok(8));
+    }
+
+    #[test]
+    fn non_finite_colors_are_rejected_before_the_shader() {
+        let effect = EffectStyle {
+            outline: None,
+            shadow: Some(EffectShadow {
+                color: [1.0, f32::NAN, 1.0, 1.0],
+                offset: [0.0; 2],
+                blur: 2.0,
+            }),
+        };
+
+        assert_eq!(
+            effect.distance_spread(),
+            Err(EffectPrepareError::InvalidEffect)
+        );
     }
 }

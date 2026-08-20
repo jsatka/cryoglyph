@@ -124,9 +124,10 @@ fn sample_group(
 }
 
 fn over(under: vec4<f32>, color: vec4<f32>, coverage: f32) -> vec4<f32> {
-    let alpha = clamp(color.a * coverage, 0.0, 1.0);
+    let safe_color = clamp(color, vec4<f32>(0.0), vec4<f32>(1.0));
+    let alpha = clamp(safe_color.a * coverage, 0.0, 1.0);
     return vec4<f32>(
-        color.rgb * alpha + under.rgb * (1.0 - alpha),
+        safe_color.rgb * alpha + under.rgb * (1.0 - alpha),
         alpha + under.a * (1.0 - alpha),
     );
 }

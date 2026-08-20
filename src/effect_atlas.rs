@@ -5,10 +5,10 @@ use rustc_hash::FxHasher;
 use std::{collections::HashSet, hash::BuildHasherDefault, slice};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry,
-    BindingResource, BindingType, CommandEncoder, Device, Extent3d, Origin3d, Queue, ShaderStages,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor,
-    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureView,
-    TextureViewDescriptor, TextureViewDimension,
+    BindingResource, BindingType, CommandEncoderDescriptor, Device, Extent3d, Origin3d, Queue,
+    ShaderStages, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor, TextureViewDimension,
 };
 
 type Hasher = BuildHasherDefault<FxHasher>;
@@ -135,7 +135,6 @@ impl EffectAtlas {
         &mut self,
         device: &Device,
         queue: &Queue,
-        encoder: &mut CommandEncoder,
         font_system: &mut FontSystem,
         swash_cache: &mut SwashCache,
         cache_key: CacheKey,
@@ -191,13 +190,10 @@ impl EffectAtlas {
         }
         let distance =
             signed_distance(&padded_alpha, padded_width as usize, padded_height as usize);
+        self.counters.sdf_builds = self.counters.sdf_builds.saturating_add(1);
 
-        let allocation = self.allocate(
-            device,
-            encoder,
-            padded_width as usize,
-            padded_height as usize,
-        )?;
+        let allocation =
+            self.allocate(device, queue, padded_width as usize, padded_height as usize)?;
         let atlas_min = allocation.rectangle.min;
         let upload_bytes = padded_pixels
             .checked_mul(std::mem::size_of::<f32>())
@@ -237,7 +233,6 @@ impl EffectAtlas {
         };
         self.glyph_cache.put(key, details);
         self.glyphs_in_use.insert(key);
-        self.counters.sdf_builds = self.counters.sdf_builds.saturating_add(1);
         self.counters.upload_calls = self.counters.upload_calls.saturating_add(1);
         self.counters.uploaded_bytes = self
             .counters
@@ -250,7 +245,7 @@ impl EffectAtlas {
     fn allocate(
         &mut self,
         device: &Device,
-        encoder: &mut CommandEncoder,
+        queue: &Queue,
         width: usize,
         height: usize,
     ) -> Result<Allocation, EffectPrepareError> {
@@ -263,7 +258,7 @@ impl EffectAtlas {
                 continue;
             }
 
-            if !self.grow(device, encoder) {
+            if !self.grow(device, queue) {
                 return Err(self.failure(EffectPrepareError::AtlasFull));
             }
         }
@@ -282,7 +277,7 @@ impl EffectAtlas {
         true
     }
 
-    fn grow(&mut self, device: &Device, encoder: &mut CommandEncoder) -> bool {
+    fn grow(&mut self, device: &Device, queue: &Queue) -> bool {
         if self.size >= self.max_texture_dimension_2d {
             return false;
         }
@@ -292,6 +287,9 @@ impl EffectAtlas {
             .saturating_mul(2)
             .min(self.max_texture_dimension_2d);
         let new_texture = create_texture(device, new_size);
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("cryoglyph effect atlas growth encoder"),
+        });
         encoder.copy_texture_to_texture(
             TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -311,6 +309,12 @@ impl EffectAtlas {
                 depth_or_array_layers: 1,
             },
         );
+        // Submit the copy immediately. `Queue::write_texture` operations made
+        // before this point are flushed before the copy, while uploads made
+        // after growth are ordered after it. Recording this copy in the
+        // caller's not-yet-submitted encoder would let a later queue upload be
+        // overwritten by the old-atlas copy at submission time.
+        queue.submit([encoder.finish()]);
         self.packer.grow(size2(new_size as i32, new_size as i32));
         self.texture = new_texture;
         self.texture_view = self.texture.create_view(&TextureViewDescriptor::default());
@@ -357,17 +361,17 @@ fn create_bind_group(device: &Device, layout: &BindGroupLayout, view: &TextureVi
 
 fn extract_alpha(content: SwashContent, data: &[u8], pixels: usize) -> Option<Vec<u8>> {
     match content {
-        SwashContent::Mask => (data.len() >= pixels).then(|| data[..pixels].to_vec()),
-        SwashContent::Color => (data.len() >= pixels.checked_mul(4)?).then(|| {
+        SwashContent::Mask => (data.len() == pixels).then(|| data.to_vec()),
+        SwashContent::Color => (data.len() == pixels.checked_mul(4)?).then(|| {
             data.chunks_exact(4)
                 .take(pixels)
                 .map(|pixel| pixel[3])
                 .collect()
         }),
         SwashContent::SubpixelMask => {
-            let channels = if data.len() >= pixels.checked_mul(4)? {
+            let channels = if data.len() == pixels.checked_mul(4)? {
                 4
-            } else if data.len() >= pixels.checked_mul(3)? {
+            } else if data.len() == pixels.checked_mul(3)? {
                 3
             } else {
                 return None;
@@ -544,8 +548,8 @@ fn f32_as_bytes(values: &[f32]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_alpha, signed_distance};
-    use crate::SwashContent;
+    use super::{EffectGlyphKey, extract_alpha, signed_distance};
+    use crate::{CacheKey, SwashContent, Weight, cosmic_text::CacheKeyFlags, fontdb};
 
     #[test]
     fn extracts_each_swash_silhouette_format() {
@@ -565,6 +569,11 @@ mod tests {
             extract_alpha(SwashContent::SubpixelMask, &[1, 9, 3, 4, 2, 8, 5, 6], 2),
             Some(vec![9, 8])
         );
+        assert_eq!(extract_alpha(SwashContent::Mask, &[4, 7, 9], 2), None);
+        assert_eq!(
+            extract_alpha(SwashContent::Color, &[1, 2, 3, 4, 5], 1),
+            None
+        );
     }
 
     #[test]
@@ -582,5 +591,32 @@ mod tests {
         assert!(distance[2] > 0.0);
         assert!(distance[3] < 0.0);
         assert!(distance[0] > distance[1]);
+    }
+
+    #[test]
+    fn cache_key_combines_physical_glyph_and_spread_bucket() {
+        let (cache_key, _, _) = CacheKey::new(
+            fontdb::ID::dummy(),
+            42,
+            72.0,
+            (10.25, 20.75),
+            Weight::NORMAL,
+            CacheKeyFlags::empty(),
+        );
+        let narrow = EffectGlyphKey {
+            cache_key,
+            spread: 8,
+        };
+        let same_bucket = EffectGlyphKey {
+            cache_key,
+            spread: 8,
+        };
+        let wider_bucket = EffectGlyphKey {
+            cache_key,
+            spread: 16,
+        };
+
+        assert_eq!(narrow, same_bucket);
+        assert_ne!(narrow, wider_bucket);
     }
 }
